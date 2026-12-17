@@ -12,3 +12,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 设计验证产物（截图、探针、headless Chrome 配置），只在本机看，不进版本库
+.design/*.png
+.design/.chrome-profile*/

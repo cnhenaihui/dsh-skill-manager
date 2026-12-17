@@ -149,7 +149,8 @@
   setTimeout(() => {
     const rows = document.querySelectorAll('.skm-row-main');
     if (rows[0]) rows[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    const imp = [...document.querySelectorAll('.skm-head-actions button')][0];
+    const imp = [...document.querySelectorAll('.skm-head-actions button')]
+      .find((button) => (button.textContent || '').includes('导入'));
     if (imp) imp.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   }, 250);
 </script>

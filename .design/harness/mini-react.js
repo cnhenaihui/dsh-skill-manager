@@ -100,7 +100,17 @@
       if (name === 'type') { el.setAttribute('type', value); return; }
       if (name === 'tabIndex') { el.setAttribute('tabindex', value); return; }
       if (name === 'autoFocus' || name === 'focusable') { return; }
-      el.setAttribute(name, String(value));
+      // SVG 属性名是大小写敏感的连字符形式（text-anchor / stroke-width / stop-color…），
+      // 直接把 textAnchor 塞进 setAttribute 会变成无效属性，表现为对齐、描边全部失效——
+      // 桩在这里必须和 React 一样做驼峰→连字符转换，否则测出来的是假象。
+      // 注意：SVG_NS 用字面量比较，避免在声明之前引用（const 有 TDZ）。
+      // viewBox / preserveAspectRatio 等在 SVG 里本来就是驼峰，React 也原样保留，不能转连字符。
+      const CAMEL_ATTRS = { viewBox: 1, preserveAspectRatio: 1, baseProfile: 1, zoomAndPan: 1 };
+      const attrName = el.namespaceURI === 'http://www.w3.org/2000/svg'
+        && /[A-Z]/.test(name) && !CAMEL_ATTRS[name]
+        ? name.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())
+        : name;
+      el.setAttribute(attrName, String(value));
     });
     if (props.ref && props.ref.current !== el) props.ref.current = el;
     void path;

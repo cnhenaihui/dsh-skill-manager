@@ -48,9 +48,11 @@ export default function register(t) {
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.ok(body.routes.includes('/api/skill-manager.list'));
-    assert.ok(body.routes.includes('/api/skill-manager.layout'));
+    assert.ok(body.routes.includes('/api/skill-manager.detail'));
     assert.ok(body.policies.includes('disabled'));
-    assert.equal(body.routes.length, 14);
+    // 14 条基础路由 + 0.5.0 的 7 条工程源绑定路由 + 0.6.0 的 2 条实时跟随路由 + 0.6.1 的 1 条工程导入
+    assert.equal(body.routes.length, 24);
+    for (const routePath of Object.values(ROUTES)) assert.ok(body.routes.includes(routePath), `ping 漏报 ${routePath}`);
   });
 
   t('list：磁盘真源 + 策略/版本字段 + 与官方目录对照', async () => {
@@ -474,5 +476,283 @@ export default function register(t) {
     body = await (await handlers.list(get(ROUTES.list))).json();
     assert.equal(body.skills.find((s) => s.name === 'alpha').policyId, 'follow');
     assert.deepEqual(body.layout.order, ['user-dsh::beta', 'user-dsh::alpha'], '排序没被策略操作清掉');
+  });
+
+  t('工程源绑定：发现 → 绑定 → 检测 → 预览 → 同步 → 归零（端到端）', async () => {
+    const { handlers, get, post, rootDir, base } = await setupHost('host-sources');
+
+    // 造一个"正在开发的工程"：技能包在这里，内容比本地新
+    const projectRoot = path.join(base, 'emp-platform');
+    const commit = 'f'.repeat(40);
+    await writeText(path.join(projectRoot, 'tools', 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程里的新说明'));
+    await writeText(path.join(projectRoot, 'tools', 'skills', 'alpha', 'references', 'a.md'), 'A2\n');
+    await writeText(path.join(projectRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeText(path.join(projectRoot, '.git', 'refs', 'heads', 'main'), `${commit}\n`);
+
+    // 1. 发现：从工程根扫出技能包，并标出它在本地对应哪个已安装技能
+    const discovered = await (await handlers.discover(post(ROUTES.discover, { projectRoot }))).json();
+    assert.equal(discovered.ok, true);
+    assert.equal(discovered.exists, true);
+    const candidate = discovered.skills.find((s) => s.name === 'alpha');
+    assert.ok(candidate, '应发现工程里的 alpha');
+    assert.equal(candidate.relPath, 'tools/skills/alpha');
+    assert.equal(candidate.installs.length, 1, '应关联到本地同名技能');
+    assert.equal(candidate.installs[0].sourceKey, 'user-dsh');
+    assert.equal(candidate.installs[0].bound, false);
+
+    // 2. 绑定：只写元数据，本地文件不动
+    const beforeBind = await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8');
+    const bound = await (await handlers.bind(post(ROUTES.bind, {
+      sourceKey: 'user-dsh',
+      name: 'alpha',
+      projectRoot,
+      relPath: 'tools/skills/alpha',
+      mode: 'sync',
+      label: 'emp-platform',
+    }))).json();
+    assert.equal(bound.ok, true);
+    assert.equal(bound.binding.upstream.label, 'emp-platform');
+    assert.equal(bound.binding.git.shortCommit, 'fffffff');
+    assert.equal(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), beforeBind, '绑定不该改动本地文件');
+    const id = bound.binding.id;
+
+    // 3. 检测：绑定基线取的是本地现状，所以上游已算"有更新"
+    const check = await (await handlers.check(post(ROUTES.check))).json();
+    const item = check.items.find((i) => i.id === id);
+    assert.equal(item.status, 'upstream-changed');
+    assert.equal(item.canSync, true);
+    assert.equal(check.counts.attention, 1);
+
+    // 4. 预览：逐文件差异，SKILL.md 被改、references/a.md 被改
+    const plan = await (await handlers.planUpdate(post(ROUTES.planUpdate, { id }))).json();
+    assert.equal(plan.ok, true);
+    assert.equal(plan.plan.identical, false);
+    assert.equal(plan.plan.files.find((f) => f.path === 'SKILL.md').status, 'changed');
+    assert.equal(plan.skillVersion, null);
+
+    // 5. 同步：内容真的写进本地，且自动生成一条"同步前"备份 + 一条带上游内容的修订
+    const updated = await (await handlers.update(post(ROUTES.update, { id, tag: 'project-sync' }))).json();
+    assert.equal(updated.ok, true);
+    assert.ok(updated.written, '应实际写盘');
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /工程里的新说明/);
+    assert.match(String(updated.captured.note), /同步自工程 emp-platform@fffffff/);
+
+    const revisions = await (await handlers.revisions(get(ROUTES.revisions, '?sourceKey=user-dsh&name=alpha'))).json();
+    assert.ok(revisions.entries.some((r) => String(r.note).includes('同步自工程 emp-platform')), '同步应留下修订');
+
+    // 6. 归零：再检查一次就是"已同步"
+    const after = await (await handlers.check(post(ROUTES.check))).json();
+    assert.equal(after.items[0].status, 'synced');
+    assert.equal(after.items[0].canSync, false);
+    assert.equal(after.counts.attention, 0);
+
+    // 7. 幂等：重复同步不写盘，只刷新基线
+    const again = await (await handlers.update(post(ROUTES.update, { id }))).json();
+    assert.equal(again.ok, true);
+    assert.equal(again.written, null);
+
+    // 8. 解除绑定只删来源记录，本地技能和版本历史都保留
+    const unbound = await (await handlers.unbind(post(ROUTES.unbind, { id }))).json();
+    assert.equal(unbound.ok, true);
+    const finalCheck = await (await handlers.check(post(ROUTES.check))).json();
+    assert.equal(finalCheck.items.length, 0);
+    assert.ok(await pathExists(path.join(rootDir, 'alpha', 'SKILL.md')), '解除绑定不该删本地技能');
+  });
+
+  t('工程导入：本地没有的技能包可直接复制进技能库，重复导入与非法路径被拒', async () => {
+    const { handlers, post, rootDir, base } = await setupHost('host-install');
+    const projectRoot = path.join(base, 'proj-import');
+    await writeText(path.join(projectRoot, 'skills', 'gamma', 'SKILL.md'), SKILL_MD('gamma', '工程独有'));
+    await writeText(path.join(projectRoot, 'skills', 'gamma', 'references', 'g.md'), 'G\n');
+
+    // 发现：gamma 本地没有 → installs 为空（界面上对应「导入并绑定」按钮）
+    const discovered = await (await handlers.discover(post(ROUTES.discover, { projectRoot }))).json();
+    const gamma = discovered.skills.find((s) => s.name === 'gamma');
+    assert.ok(gamma);
+    assert.equal(gamma.installs.length, 0);
+
+    // 导入：复制进用户级技能根（~/.dsh/skills），文件内容一致
+    const installed = await (await handlers.install(post(ROUTES.install, { projectRoot, relPath: 'skills/gamma' }))).json();
+    assert.equal(installed.ok, true);
+    assert.equal(installed.installed.name, 'gamma');
+    assert.equal(installed.installed.sourceKey, 'user-dsh');
+    assert.equal(installed.installed.dir, path.join(rootDir, 'gamma'));
+    assert.equal(installed.installed.fileCount, 2);
+    assert.match(await fs.readFile(path.join(rootDir, 'gamma', 'SKILL.md'), 'utf8'), /工程独有/);
+    assert.equal(await fs.readFile(path.join(rootDir, 'gamma', 'references', 'g.md'), 'utf8'), 'G\n');
+
+    // 重复导入：同名已存在 → 409，不覆盖
+    const dup = await handlers.install(post(ROUTES.install, { projectRoot, relPath: 'skills/gamma' }));
+    assert.equal(dup.status, 409);
+    assert.equal((await dup.json()).existing.name, 'gamma');
+
+    // 路径逃逸 / 不存在 / 缺 SKILL.md 都要拒绝
+    assert.equal((await handlers.install(post(ROUTES.install, { projectRoot, relPath: '../outside' }))).status, 400);
+    assert.equal((await handlers.install(post(ROUTES.install, { projectRoot, relPath: 'skills/nope' }))).status, 404);
+    await writeText(path.join(projectRoot, 'skills', 'empty-dir', 'readme.txt'), 'x');
+    assert.equal((await handlers.install(post(ROUTES.install, { projectRoot, relPath: 'skills/empty-dir' }))).status, 400);
+
+    // 导入后重新发现：本地已有，可继续绑定
+    const again = await (await handlers.discover(post(ROUTES.discover, { projectRoot }))).json();
+    const gamma2 = again.skills.find((s) => s.name === 'gamma');
+    assert.equal(gamma2.installs.length, 1);
+    assert.equal(gamma2.installs[0].bound, false);
+    assert.equal(gamma2.installs[0].inSkillsRoot, true);
+  });
+
+  t('绑定：不在用户级技能库 ~/.dsh/skills 的技能会被拒绝', async () => {
+    const base = await makeTempDir('host-bind-root');
+    const dataDir = path.join(base, 'data');
+    const rootDir = path.join(base, 'skills');
+    const projectSkills = path.join(base, 'proj-skills');
+    await writeText(path.join(rootDir, 'alpha', 'SKILL.md'), SKILL_MD('alpha'));
+    await writeText(path.join(projectSkills, 'foreign', 'SKILL.md'), SKILL_MD('foreign'));
+    const projectRoot = path.join(base, 'proj');
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程版'));
+    await writeText(path.join(projectRoot, 'skills', 'foreign', 'SKILL.md'), SKILL_MD('foreign', '工程版'));
+
+    const policy = createPolicyStore({ dataDir });
+    const store = createRevisionStore({ dataDir });
+    const rootsOf = () => [
+      { key: 'project-dsh', rank: 100, dir: projectSkills, label: '项目级技能根', managed: true },
+      { key: 'user-dsh', rank: 400, dir: rootDir, label: '用户级技能根', managed: true },
+    ];
+    const handlers = createHandlers({ dataDir, policy, store, rootsOf });
+    const post = (route, body) => new Request(`http://127.0.0.1:43120${route}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+
+    // 用户级根里的 alpha：可以绑定
+    const okRes = await handlers.bind(post(ROUTES.bind, {
+      sourceKey: 'user-dsh', name: 'alpha', projectRoot, relPath: 'skills/alpha',
+    }));
+    assert.equal(okRes.status, 200);
+    assert.equal((await okRes.json()).binding.name, 'alpha');
+
+    // 项目级根里的 foreign：不在 ~/.dsh/skills，绑定被拒并提示先去拉取
+    const rej = await handlers.bind(post(ROUTES.bind, {
+      sourceKey: 'project-dsh', name: 'foreign', projectRoot, relPath: 'skills/foreign',
+    }));
+    assert.equal(rej.status, 409);
+    const rejBody = await rej.json();
+    assert.equal(rejBody.error, 'not-in-skills-root');
+    assert.match(rejBody.message, /用户级技能库/);
+    assert.match(rejBody.message, /拉取到 ~\/\.dsh\/skills/);
+  });
+
+  t('工程源绑定：上游内容与本地不一致时，本地改动会被判成冲突', async () => {
+    const { handlers, get, post, rootDir, base } = await setupHost('host-sources-conflict');
+    const projectRoot = path.join(base, 'proj');
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程的版本'));
+    const bound = await (await handlers.bind(post(ROUTES.bind, {
+      sourceKey: 'user-dsh', name: 'alpha', projectRoot, relPath: 'skills/alpha',
+    }))).json();
+    const id = bound.binding.id;
+
+    // 先同步一次，记下基线
+    await handlers.update(post(ROUTES.update, { id }));
+    // 两边各改一处 → 冲突
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程又改了'));
+    await writeText(path.join(rootDir, 'alpha', 'references', 'a.md'), 'locally edited\n');
+
+    const check = await (await handlers.check(post(ROUTES.check))).json();
+    const item = check.items.find((i) => i.id === id);
+    assert.equal(item.status, 'conflict');
+    assert.equal(item.localChanged, true);
+    assert.equal(item.upstreamChanged, true);
+
+    // 冲突时仍然允许"以工程为准"，但界面必须先告知会覆盖本地改动
+    const plan = await (await handlers.planUpdate(post(ROUTES.planUpdate, { id }))).json();
+    assert.equal(plan.plan.summary.changed >= 1, true);
+  });
+
+  t('实时跟随：follow 后本地目录指向工程，check 归零，unfollow 还原成副本', async () => {
+    const { handlers, get, post, rootDir, base } = await setupHost('host-follow');
+    const projectRoot = path.join(base, 'proj');
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程的版本'));
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'references', 'a.md'), 'A2\n');
+
+    const bound = await (
+      await handlers.bind(
+        post(ROUTES.bind, { sourceKey: 'user-dsh', name: 'alpha', projectRoot, relPath: 'skills/alpha', label: 'proj' }),
+      )
+    ).json();
+    const id = bound.binding.id;
+
+    const followed = await (await handlers.follow(post(ROUTES.follow, { id }))).json();
+    assert.equal(followed.changed, true);
+    assert.equal(followed.binding.mode, 'watch');
+    assert.equal(followed.binding.link.isLink, true);
+    assert.equal(followed.binding.status, 'synced');
+
+    // 本地读到的就是工程内容（不需要同步）
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /工程的版本/);
+    const stat = await fs.lstat(path.join(rootDir, 'alpha'));
+    assert.equal(stat.isSymbolicLink(), true);
+    assert.equal(path.resolve(followed.binding.link.target), path.resolve(path.join(projectRoot, 'skills', 'alpha')));
+
+    // 工程改内容 → 本地立刻可见（零操作）
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程更新了'));
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /工程更新了/);
+    const check = await (await handlers.check(post(ROUTES.check))).json();
+    assert.equal(check.items[0].status, 'synced');
+    assert.equal(check.items[0].canSync, false);
+
+    // watch 模式不接受 update / planUpdate
+    assert.equal((await handlers.planUpdate(post(ROUTES.planUpdate, { id }))).status, 400);
+    assert.equal((await handlers.update(post(ROUTES.update, { id }))).status, 400);
+
+    // restore 也不该把链接换成普通目录
+    const revisions = await (await handlers.revisions(get(ROUTES.revisions, '?sourceKey=user-dsh&name=alpha'))).json();
+    const someRevision = revisions.entries[0]?.contentHash;
+    if (someRevision) {
+      assert.equal(
+        (await handlers.restore(post(ROUTES.restore, { sourceKey: 'user-dsh', name: 'alpha', revisionId: someRevision }))).status,
+        400,
+      );
+    }
+
+    // 取消跟随 → 变成真实副本，内容等于工程当前版本
+    const unfollowed = await (await handlers.unfollow(post(ROUTES.unfollow, { id }))).json();
+    assert.equal(unfollowed.changed, true);
+    assert.equal(unfollowed.binding.mode, 'sync');
+    assert.equal(unfollowed.binding.link.isLink, false);
+    const afterStat = await fs.lstat(path.join(rootDir, 'alpha'));
+    assert.equal(afterStat.isSymbolicLink(), false);
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /工程更新了/);
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'references', 'a.md'), 'utf8'), /A2/);
+
+    // 副本与工程脱钩：再改工程不影响本地
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '工程又改'));
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /工程更新了/);
+  });
+
+  t('自动同步：auto 模式下检查到新版本时自动拉平（先存本地版本）', async () => {
+    const { handlers, get, post, rootDir, base } = await setupHost('host-autosync');
+    const projectRoot = path.join(base, 'proj');
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '1.0'));
+    const bound = await (
+      await handlers.bind(
+        post(ROUTES.bind, { sourceKey: 'user-dsh', name: 'alpha', projectRoot, relPath: 'skills/alpha', mode: 'auto' }),
+      )
+    ).json();
+    assert.equal(bound.binding.mode, 'auto', '绑定默认就是自动同步');
+    const id = bound.binding.id;
+
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '2.0'));
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'references', 'new.md'), 'new\n');
+
+    const check = await (await handlers.check(post(ROUTES.check))).json();
+    assert.equal(check.autoSynced.length, 1);
+    assert.equal(check.autoSynced[0].id, id);
+    assert.equal(check.items.find((i) => i.id === id).status, 'synced');
+    assert.match(await fs.readFile(path.join(rootDir, 'alpha', 'SKILL.md'), 'utf8'), /2.0/);
+    assert.ok(await pathExists(path.join(rootDir, 'alpha', 'references', 'new.md')));
+
+    // 自动拉平前，本地旧内容被存进了版本历史
+    const revisions = await (await handlers.revisions(get(ROUTES.revisions, '?sourceKey=user-dsh&name=alpha'))).json();
+    assert.ok(revisions.entries.length >= 1);
   });
 }

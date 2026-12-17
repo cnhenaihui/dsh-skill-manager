@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>技能管理 · 工程来源面板</title>
+<link rel="stylesheet" href="harness.css" />
+</head>
+<body>
+<div id="errors"></div>
+<div id="root"></div>
+<script src="mini-react.js"></script>
+<script>
+  /* ---- 运行时错误浮层 ---- */
+  const errors = document.getElementById('errors');
+  window.__harnessError = (error) => {
+    const box = document.createElement('pre');
+    box.className = 'err';
+    box.textContent = (error && (error.stack || error.message)) || String(error);
+    errors.appendChild(box);
+    console.error(error);
+  };
+  window.addEventListener('error', (event) => window.__harnessError(event.error || event.message));
+  window.addEventListener('unhandledrejection', (event) => window.__harnessError(event.reason));
+
+  window.__ModuleLoader__ = {
+    load(registration) {
+      const mod = registration.factory((id) => (id === 'react' ? window.MiniReact : {}));
+      window.__plugin = mod;
+    },
+  };
+</script>
+
+<script>
+  /* ---- 假数据：一个工程、四个绑定、四种状态 ---- */
+  const SOURCE_A = { key: 'user-dsh', label: '~/.dsh/skills', rank: 100 };
+  const SOURCE_B = { key: 'profile-desktop', label: 'profile skills', rank: 300 };
+  const PROJECT_ROOT = 'D:\\work\\my-project';
+
+  const skills = [
+    {
+      name: 'code-review', dirName: 'code-review', sourceKey: SOURCE_A.key, sourceLabel: SOURCE_A.label, rank: 100,
+      kind: 'bundle', dir: 'C:/Users/me/.dsh/skills/code-review', path: 'C:/Users/me/.dsh/skills/code-review/SKILL.md',
+      bytes: 25190, fileCount: 8, description: '审查代码变更，按严重度输出可执行的修改清单', whenToUse: '用户要求 review 或提交前自检时',
+      policyId: 'enabled', policyLabel: '启用', followFile: false, filePolicyId: 'enabled', revisionCount: 3,
+      lastRevisionAt: Date.now() - 2 * 3600e3, lastRevisionTag: 'v1.2', shadowed: false, diagnostics: [],
+    },
+    {
+      name: 'zh-helper', dirName: 'zh-helper', sourceKey: SOURCE_A.key, sourceLabel: SOURCE_A.label, rank: 100,
+      kind: 'bundle', dir: 'C:/Users/me/.dsh/skills/zh-helper', path: 'C:/Users/me/.dsh/skills/zh-helper/SKILL.md',
+      bytes: 2140, fileCount: 1, description: '中文写作助手：把口语改写成正式文档', whenToUse: null,
+      policyId: 'follow', policyLabel: '跟随文件', followFile: true, filePolicyId: 'follow', revisionCount: 1,
+      lastRevisionAt: Date.now() - 3 * 86400e3, lastRevisionTag: null, shadowed: false, diagnostics: [],
+    },
+    {
+      name: 'baa-generator', dirName: 'baa-generator', sourceKey: SOURCE_B.key, sourceLabel: SOURCE_B.label, rank: 300,
+      kind: 'bundle', dir: 'C:/Users/me/.dsh/profiles/desktop/skills/baa-generator', path: 'C:/Users/me/.dsh/profiles/desktop/skills/baa-generator/SKILL.md',
+      bytes: 18342, fileCount: 4, description: '分阶段生成业务架构分析报告，作为 SRS 的业务依据', whenToUse: null,
+      policyId: 'disabled', policyLabel: '停用', followFile: false, filePolicyId: 'enabled', revisionCount: 5,
+      lastRevisionAt: Date.now() - 26 * 3600e3, lastRevisionTag: null, shadowed: false, diagnostics: [],
+    },
+    {
+      name: 'legacy-broken', dirName: 'legacy-broken', sourceKey: SOURCE_B.key, sourceLabel: SOURCE_B.label, rank: 300,
+      kind: 'bundle', dir: 'C:/Users/me/.dsh/profiles/desktop/skills/legacy-broken', path: 'C:/Users/me/.dsh/profiles/desktop/skills/legacy-broken/SKILL.md',
+      bytes: 990, fileCount: 1, description: '老的停用策略技能，frontmatter 用了废弃 camelCase 键', whenToUse: null,
+      policyId: 'follow', policyLabel: '跟随文件', followFile: true, filePolicyId: 'follow', revisionCount: 1,
+      lastRevisionAt: Date.now() - 5 * 86400e3, lastRevisionTag: null, shadowed: false,
+      diagnostics: [{ code: 'deprecated-key', message: 'disableModelInvocation 是旧键' }],
+    },
+  ];
+
+  const listPayload = {
+    scannedAt: Date.now(),
+    roots: [
+      { key: SOURCE_A.key, label: SOURCE_A.label, rank: 100, dir: 'C:/Users/me/.dsh/skills', managed: true, exists: true },
+      { key: SOURCE_B.key, label: SOURCE_B.label, rank: 300, dir: 'C:/Users/me/.dsh/profiles/desktop/skills', managed: true, exists: true },
+    ],
+    skills,
+    invalid: [],
+    warnings: [],
+    official: { available: true, complete: true, count: 4, items: [] },
+    overlay: { global: true, scopes: 2, active: [], warnings: [] },
+    layout: { version: 1, groups: [], assignments: {}, order: [] },
+  };
+
+  const binding = (overrides) => Object.assign({
+    sourceKey: SOURCE_A.key, name: 'code-review',
+    projectRoot: PROJECT_ROOT, relPath: '.claude/skills/code-review',
+    mode: 'auto', label: 'my-project',
+    baseline: { local: 'aa11bb22cc33dd44', upstream: 'ff99ee88dd77cc66' },
+    git: { commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', shortCommit: 'a1b2c3d', ref: 'main' },
+    skillVersion: '1.3.0',
+    boundAt: Date.now() - 6 * 86400e3, lastSyncAt: Date.now() - 6 * 86400e3, lastSeenAt: Date.now() - 60e3, notes: '',
+  }, overrides);
+
+  const sourceItems = [
+    binding({
+      id: 'user-dsh::code-review', name: 'code-review',
+      status: 'upstream-changed', statusLabel: '工程里有更新', hint: '工程侧有新内容，可以同步',
+      canSync: true, localChanged: false, upstreamChanged: true,
+      upstreamExists: true, installedExists: true, skillVersion: '1.3.0',
+      link: { isLink: false, target: null },
+      upstream: { projectRoot: PROJECT_ROOT, relPath: '.claude/skills/code-review', mode: 'auto', label: 'my-project' },
+    }),
+    binding({
+      id: 'user-dsh::zh-helper', name: 'zh-helper', relPath: '.claude/skills/zh-helper',
+      status: 'synced', statusLabel: '实时跟随中', hint: '本地目录指向工程，工程改动实时可见',
+      canSync: false, localChanged: false, upstreamChanged: false,
+      upstreamExists: true, installedExists: true, skillVersion: '0.4.0',
+      link: { isLink: true, target: 'D:\\work\\my-project\\.claude\\skills\\zh-helper' },
+      upstream: { projectRoot: PROJECT_ROOT, relPath: '.claude/skills/zh-helper', mode: 'watch', label: 'my-project' },
+    }),
+    binding({
+      id: 'profile-desktop::baa-generator', sourceKey: SOURCE_B.key, name: 'baa-generator', relPath: '.claude/skills/baa-generator',
+      status: 'conflict', statusLabel: '两边都改过', hint: '本地和工程都有改动，先看差异再决定',
+      canSync: true, localChanged: true, upstreamChanged: true,
+      upstreamExists: true, installedExists: true, skillVersion: '2.1.0',
+      link: { isLink: false, target: null },
+      upstream: { projectRoot: PROJECT_ROOT, relPath: '.claude/skills/baa-generator', mode: 'sync', label: 'my-project' },
+    }),
+    binding({
+      id: 'profile-desktop::legacy-broken', sourceKey: SOURCE_B.key, name: 'legacy-broken', relPath: '.claude/skills/legacy-broken',
+      status: 'link-broken', statusLabel: '跟随已断开', hint: '本地原本是指向工程的链接，链接失效了',
+      canSync: false, localChanged: false, upstreamChanged: false,
+      upstreamExists: true, installedExists: true, skillVersion: null,
+      git: null,
+      link: { isLink: true, target: 'D:\\work\\old-project\\.claude\\skills\\legacy-broken' },
+      upstream: { projectRoot: PROJECT_ROOT, relPath: '.claude/skills/legacy-broken', mode: 'watch', label: 'my-project' },
+    }),
+  ];
+
+  const checkPayload = {
+    ok: true,
+    checkedAt: Date.now(),
+    counts: { total: 4, synced: 1, upstreamChanged: 1, localChanged: 0, conflict: 1, missingUpstream: 0, missingInstalled: 0, linkBroken: 1, error: 0, attention: 3 },
+    items: sourceItems,
+  };
+
+  const planPayload = {
+    ok: true,
+    id: 'user-dsh::code-review',
+    name: 'code-review',
+    upstreamDir: 'D:\\work\\my-project\\.claude\\skills\\code-review',
+    installedPath: 'C:/Users/me/.dsh/skills/code-review',
+    upstreamLabel: 'my-project',
+    local: { sha256: 'aa11bb22cc33dd44', totalBytes: 25190, fileCount: 8 },
+    upstream: { sha256: 'ff99ee88dd77cc66', totalBytes: 26480, fileCount: 9 },
+    baseline: { local: 'aa11bb22cc33dd44', upstream: 'c0ffee0011223344' },
+    git: { commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', shortCommit: 'a1b2c3d', ref: 'main' },
+    skillVersion: '1.3.0',
+    plan: {
+      summary: { added: 1, changed: 2, removed: 0 },
+      identical: false,
+      bytesDelta: 1290,
+      files: [
+        { path: 'SKILL.md', status: 'changed', bytes: 3400 },
+        { path: 'references/severity.md', status: 'changed', bytes: 6210 },
+        { path: 'references/checklist.md', status: 'added', bytes: 1880 },
+        { path: 'scripts/collect.mjs', status: 'changed', bytes: 1990 },
+      ],
+    },
+  };
+
+  const discoverPayload = {
+    ok: true,
+    projectRoot: PROJECT_ROOT,
+    exists: true,
+    git: { commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', shortCommit: 'a1b2c3d', ref: 'main' },
+    skills: [
+      {
+        name: 'code-review', dirName: 'code-review', relPath: '.claude/skills/code-review',
+        dir: 'D:\\work\\my-project\\.claude\\skills\\code-review',
+        description: '审查代码变更，按严重度输出可执行的修改清单', whenToUse: '用户要求 review 或提交前自检时', version: '1.3.0',
+        installs: [{
+          sourceKey: SOURCE_A.key, sourceLabel: SOURCE_A.label, name: 'code-review', kind: 'bundle',
+          dir: 'C:/Users/me/.dsh/skills/code-review', path: 'C:/Users/me/.dsh/skills/code-review/SKILL.md',
+          rank: 100, policyId: 'enabled', shadowed: false, bindingId: 'user-dsh::code-review', bound: true,
+          inSkillsRoot: true,
+        }],
+      },
+      {
+        name: 'xlsx', dirName: 'xlsx', relPath: '.claude/skills/xlsx',
+        dir: 'D:\\work\\my-project\\.claude\\skills\\xlsx',
+        description: '读写 Excel 工作簿、公式与格式', whenToUse: null, version: '2.0.0',
+        installs: [{
+          sourceKey: SOURCE_B.key, sourceLabel: SOURCE_B.label, name: 'xlsx', kind: 'bundle',
+          dir: 'C:/Users/me/.dsh/profiles/desktop/skills/xlsx', path: 'C:/Users/me/.dsh/profiles/desktop/skills/xlsx/SKILL.md',
+          rank: 300, policyId: 'follow', shadowed: false, bindingId: null, bound: false,
+          inSkillsRoot: false,
+        }],
+      },
+      {
+        name: 'pdf-helper', dirName: 'pdf-helper', relPath: '.claude/skills/pdf-helper',
+        dir: 'D:\\work\\my-project\\.claude\\skills\\pdf-helper',
+        description: '填表、合并与抽取 PDF 表单字段', whenToUse: null, version: '0.9.2',
+        installs: [],
+      },
+      {
+        name: 'notes', dirName: 'notes', relPath: 'tools/notes',
+        dir: 'D:\\work\\my-project\\tools\\notes',
+        description: null, whenToUse: null, version: null,
+        installs: [],
+      },
+    ],
+    truncated: false,
+    visited: 412,
+    note: '扫描完成',
+  };
+
+  const json = (body) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+
+  window.fetch = (url) => {
+    const target = String(url);
+    if (target.includes('.list')) return json(listPayload);
+    if (target.includes('.status')) return json({ ok: true, counts: {}, items: [] });
+    if (target.includes('.check')) return json(checkPayload);
+    if (target.includes('.plan-update')) return json(planPayload);
+    if (target.includes('.discover')) return json(discoverPayload);
+    if (target.includes('.install')) return json({ ok: true, installed: { sourceKey: SOURCE_A.key, sourceLabel: SOURCE_A.label, name: 'pdf-helper', dir: 'C:/Users/me/.dsh/skills/pdf-helper', path: 'C:/Users/me/.dsh/skills/pdf-helper/SKILL.md', fileCount: 3 }, note: '已导入到用户级技能库 ~/.dsh/skills' });
+    if (target.includes('.update')) return json({ ok: true, id: 'user-dsh::code-review', name: 'code-review', captured: { contentHash: 'new1', created: true }, written: { files: 4 }, skillVersion: '1.3.0', note: '已同步' });
+    if (target.includes('.bind')) return json({ ok: true, binding: binding({ id: 'user-dsh::code-review' }), note: '已绑定' });
+    if (target.includes('.unbind')) return json({ ok: true, id: 'user-dsh::code-review', note: '已解除' });
+    if (target.includes('.follow')) return json({ ok: true, id: 'user-dsh::code-review', name: 'code-review', changed: true, binding: binding({ id: 'user-dsh::code-review', link: { isLink: true, target: 'D:\\work\\my-project\\.claude\\skills\\code-review' }, upstream: { projectRoot: PROJECT_ROOT, relPath: '.claude/skills/code-review', mode: 'watch', label: 'my-project' } }), note: '已切换为实时跟随' });
+    return json({ ok: true });
+  };
+</script>
+
+<script src="../../client.js"></script>
+<script>
+  const ctx = {
+    slots: {
+      inject(name, register) {
+        const dispose = register();
+        return typeof dispose === 'function' ? dispose : () => {};
+      },
+      register(options, component) {
+        window.__panel = component;
+        return () => {};
+      },
+    },
+  };
+  window.__plugin.apply(ctx);
+  window.MiniReact.render(window.__panel, document.getElementById('root'));
+
+  /* 打开「工程来源」面板；#discover 时再展开扫描入口并扫描一次，#plan 时展开第一条差异 */
+  setTimeout(() => {
+    const trigger = [...document.querySelectorAll('.skm-head-actions button')]
+      .find((button) => (button.textContent || '').includes('工程来源'));
+    if (trigger) trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    setTimeout(() => {
+      const body = document.querySelector('.skm-dialog-body');
+      if (!body) return;
+      if (location.hash === '#discover') {
+        const openBtn = [...document.querySelectorAll('.skm-dialog button')]
+          .find((button) => (button.textContent || '').includes('绑定到工程'));
+        if (openBtn) openBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        setTimeout(() => {
+          const input = document.querySelector('.skm-dialog input');
+          if (input) {
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            setter.call(input, PROJECT_ROOT);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          setTimeout(() => {
+            const scan = [...document.querySelectorAll('.skm-dialog button')]
+              .find((button) => (button.textContent || '').includes('扫描'));
+            if (scan) scan.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          }, 700);
+        }, 400);
+        return;
+      }
+      const target = [...body.querySelectorAll('button')]
+        .find((button) => (button.textContent || '').trim() === '差异');
+      if (target) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }, 300);
+  }, 250);
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@ import {
   parseFrontmatterBoolean,
   isSkillName,
   policyIdOf,
+  extractSkillRefs,
 } from '../lib/core/frontmatter.js';
 import { dshHome } from './helpers.js';
 
@@ -178,15 +179,13 @@ export default function register(t) {
     }
   });
 
-  t('真实技能库：已知特例（折叠描述 / 未知键 / 用户专用）', async () => {
-    const hyper = parseSkillDocument(await readReal('hyperframes-cli'));
-    assert.equal(hyper.ok, true);
-    assert.ok(hyper.skill.description.length > 100, '折叠块描述应被完整读出');
-
+  t('真实技能库：已知特例（未知键 / 用户专用）', async () => {
+    // 这里只断言"结构特征"，不绑定用户的技能文案——技能库内容会随工程演进，
+    // 折叠描述的完整读取已由上方的构造函数用例覆盖。
     const baa = parseSkillDocument(await readReal('baa-generator'));
     assert.equal(baa.ok, true);
     assert.ok(baa.skill.extraKeys.includes('agent_created'), '应识别出未知键 agent_created');
-    assert.ok(baa.skill.description.includes('业务架构分析报告'));
+    assert.ok(baa.skill.description.length > 0, '描述应被读出');
 
     const grillMe = parseSkillDocument(await readReal('grill-me'));
     assert.equal(grillMe.ok, true);
@@ -203,5 +202,24 @@ export default function register(t) {
     assert.equal(split.body.text, '正文');
     const keys = scanTopLevelKeys(split.frontmatter.text).map((k) => k.key);
     assert.deepEqual(keys, ['name', 'description']);
+  });
+
+  t('正文里的 $技能名 会被收进 refs，shell 变量不会', () => {
+    const raw = [
+      '---',
+      'name: demo-skill',
+      'description: ' + '演示用；需要时交给 $other-skill 处理',
+      '---',
+      '',
+      '先看 $other-skill 的附录，再执行 npm run build。',
+      '路径是 $HOME/.dsh，参数是 $1，价格是 $5。',
+      '',
+    ].join('\n');
+    const parsed = parseSkillDocument(raw);
+    assert.equal(parsed.ok, true);
+    // 描述和正文合并去重；$HOME / $1 / $5 不是技能名
+    assert.deepEqual(parsed.skill.refs, ['other-skill']);
+    assert.deepEqual(extractSkillRefs(['$a-1 $c-3-', '$b-2']), ['a-1', 'c-3', 'b-2']);
+    assert.deepEqual(extractSkillRefs([undefined, null, 42]), []);
   });
 }

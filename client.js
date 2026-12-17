@@ -4,7 +4,7 @@
  * 设计原则（v0.3）：**默认只给一屏能看完的东西**。
  *   1. 一屏一览：每行 = 技能名 + 一行描述 + 来源/版本/时间。原来 10 列的表格收进这一行。
  *   2. 按需展开：点一行展开版本历史、差异、SKILL.md 原文；同一时刻只展开一个。
- *   3. 低频入口收纳：导入进对话框；诊断（被官方丢弃的条目 / 目录差异 / 覆盖层状态）折叠到底部。
+ *   3. 低频入口收纳：导入进对话框；诊断（被官方丢弃的条目 / 扫描告警 / 覆盖层状态）折叠到底部。
  *   4. 只常驻有意义的操作：主按钮「导入」「导出全部」，其余操作出现在其上下文里。
  *   5. 零运行时依赖：图标是内联 SVG，样式全部用宿主语义令牌（--dsw-*）并带兜底值，
  *      不 require 任何官方包，不改变 README §5.5 的装载约束。
@@ -33,7 +33,46 @@ window.__ModuleLoader__.load({
       baseline: '/api/skill-manager.baseline',
       status: '/api/skill-manager.status',
       layout: '/api/skill-manager.layout',
+      // 0.5.0 工程技能源：技能与「正在开发的工程里的技能包」之间的绑定与同步
+      sources: '/api/skill-manager.sources',
+      discover: '/api/skill-manager.discover',
+      bind: '/api/skill-manager.bind',
+      unbind: '/api/skill-manager.unbind',
+      check: '/api/skill-manager.check',
+      planUpdate: '/api/skill-manager.plan-update',
+      update: '/api/skill-manager.update',
+      // 0.6.0 实时跟随：把本地目录换成指向工程的链接，工程一改本地立刻是新的
+      follow: '/api/skill-manager.follow',
+      unfollow: '/api/skill-manager.unfollow',
+      // 0.6.1 从工程直接导入：本地没有同名技能时，一步装进来
+      install: '/api/skill-manager.install',
     };
+
+    /**
+     * 工程来源的状态 → 界面上的说法与色调。
+     * 文案要点：永远先说「影响是什么」，再说「你能不能点」。
+     */
+    const SOURCE_STATUS = {
+      synced: { tone: 'ok', label: '已同步', hint: '本地与工程侧内容一致' },
+      'upstream-changed': { tone: 'warn', label: '有更新', hint: '工程侧比本地新，可以一键同步' },
+      'local-changed': { tone: 'muted', label: '本地改过', hint: '本地内容改动过；同步会以工程侧为准' },
+      conflict: { tone: 'warn', label: '需确认', hint: '两边都改过，同步前先看差异' },
+      'missing-upstream': { tone: 'muted', label: '工程里没了', hint: '工程目录里找不到这个技能了' },
+      'missing-installed': { tone: 'err', label: '本地缺失', hint: '本地技能目录不见了' },
+      'link-broken': { tone: 'warn', label: '跟随已断开', hint: '本地原本是指向工程的链接，链接失效了；可按差异重新同步' },
+      error: { tone: 'err', label: '检查失败', hint: '检查过程出错，详情见提示' },
+    };
+
+    /**
+     * 三种同步模式 —— 用户在绑定面板里能直接选，选完就能在行里一路走到底。
+     * 默认 auto：绑定即生效，不需要人再记得点。
+     */
+    const BINDING_MODES = [
+      { id: 'auto', label: '自动同步', hint: '每次打开/检查时，工程有新版本就自动拉平（先存本地版本）' },
+      { id: 'sync', label: '手动同步', hint: '检测到新版本后，点「同步」才更新' },
+      { id: 'watch', label: '实时跟随', hint: '本地目录直接指向工程（快捷方式）；ds 里永远是该工程当前内容' },
+    ];
+    const BINDING_MODE_MAP = Object.fromEntries(BINDING_MODES.map((m) => [m.id, m]));
 
     const POLICIES = [
       { id: 'follow', label: '跟随文件', short: '跟随文件', hint: '由 SKILL.md 的 frontmatter 决定', tone: 'soft' },
@@ -134,6 +173,27 @@ window.__ModuleLoader__.load({
     const IconPlus = (p) => svg(['M8 3.4v9.2', 'M3.4 8h9.2'], (p && p.size) || 13);
     const IconTrash = (p) => svg(['M3.4 4.6h9.2', 'M6.4 4.6V3.2h3.2v1.4', 'M4.8 4.6l.6 8.2h5.2l.6-8.2'], (p && p.size) || 12);
     const IconClose = (p) => svg(['M4 4l8 8', 'M12 4l-8 8'], (p && p.size) || 12);
+    // 链环：表示"这个技能与工程里的目录绑定"
+    const IconLink = (p) => svg([
+      'M6.6 9.4a2.6 2.6 0 0 0 3.7 0l1.9-1.9a2.6 2.6 0 0 0-3.7-3.7l-1 .9',
+      'M9.4 6.6a2.6 2.6 0 0 0-3.7 0L3.8 8.5a2.6 2.6 0 0 0 3.7 3.7l1-.9',
+    ], (p && p.size) || 13);
+    // 侧栏入口：一本翻开的技能手册
+    const SkillIcon = (p) => h('svg', {
+      width: (p && p.size) || 18,
+      height: (p && p.size) || 18,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.5',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      focusable: 'false',
+    }, [
+      h('path', { key: 'a', d: 'M4 5.2c2.6-.9 5.2-.7 8 .9v12.2c-2.8-1.6-5.4-1.8-8-.9V5.2Z' }),
+      h('path', { key: 'b', d: 'M20 5.2c-2.6-.9-5.2-.7-8 .9v12.2c2.8-1.6 5.4-1.8 8-.9V5.2Z' }),
+    ]);
 
     /* ---------------- 小工具 ---------------- */
 
@@ -253,13 +313,20 @@ window.__ModuleLoader__.load({
   --skm-radius-md: var(--dsw-radius-md, 8px);
   --skm-elevation: var(--dsw-elevation-prominent, 0 8px 28px rgba(16, 20, 28, .18));
   --skm-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  max-width: 820px;
+  display: block;
+  height: 100%;
+  overflow: auto;
+  padding: 30px 34px 64px;
   color: var(--skm-label);
   font-size: 13px;
   line-height: 1.55;
+}
+.skm-page {
+  width: 100%;
+  max-width: 1020px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
 }
 .skm-root *, .skm-root *::before, .skm-root *::after { box-sizing: border-box; }
 .skm-root button, .skm-root input, .skm-root select, .skm-root textarea { font-family: inherit; font-size: inherit; color: inherit; }
@@ -269,8 +336,8 @@ window.__ModuleLoader__.load({
 
 /* 页头 */
 .skm-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.skm-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.skm-head .skm-meta { margin: 3px 0 0; color: var(--skm-label-3); font-size: 11.5px; }
+.skm-head h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.01em; }
+.skm-head .skm-meta { margin: 4px 0 0; color: var(--skm-label-3); font-size: 12px; }
 .skm-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 
 /* 按钮 */
@@ -308,15 +375,18 @@ window.__ModuleLoader__.load({
 /* 列表 */
 .skm-list { list-style: none; margin: 14px 0 0; padding: 0; border-top: .5px solid var(--skm-border-1); }
 .skm-row { border-bottom: .5px solid var(--skm-border-1); }
-.skm-row-line { display: flex; align-items: flex-start; gap: 8px; padding: 9px 2px; border-radius: var(--skm-radius-sm); }
-.skm-row-line:hover { background: color-mix(in srgb, var(--skm-label) 2%, transparent); }
+/* 工程来源需要处理的技能：左侧细色条，扫一眼就能找到 */
+.skm-row.src-warn .skm-row-line { box-shadow: inset 2px 0 0 0 var(--skm-warn); }
+.skm-row.src-err .skm-row-line { box-shadow: inset 2px 0 0 0 var(--skm-err); }
+.skm-row-line { display: flex; align-items: flex-start; gap: 8px; padding: 10px 6px; border-radius: var(--skm-radius-sm); }
+.skm-row-line:hover { background: color-mix(in srgb, var(--skm-label) 3%, transparent); }
 .skm-check { flex: none; width: 14px; height: 14px; margin: 4px 0 0 2px; accent-color: var(--skm-brand); }
 .skm-row-main { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 6px; padding: 0; border: none; background: transparent; text-align: left; }
 .skm-chev { flex: none; margin-top: 3px; color: var(--skm-label-3); display: inline-flex; transition: transform .15s ease; }
 .skm-row.open .skm-chev { transform: rotate(90deg); }
-.skm-body { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.skm-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .skm-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.skm-title { font-weight: 600; }
+.skm-title { font-weight: 600; font-size: 13px; }
 .skm-desc { color: var(--skm-label-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .skm-meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--skm-label-3); font-size: 11px; }
 .skm-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
@@ -445,9 +515,303 @@ window.__ModuleLoader__.load({
 .skm-dialog-foot { display: flex; justify-content: flex-end; gap: 6px; padding: 10px 16px 14px; border-top: .5px solid var(--skm-border-1); }
 .skm-drop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .skm-plan-summary { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.skm-planbox { margin-top: 6px; padding: 8px 10px 10px; background: var(--skm-layer-2); border-radius: var(--skm-radius-sm); }
+.skm-planbox .skm-plan-summary { margin: 0 0 6px; }
 .skm-plan { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .skm-plan th { text-align: left; font-weight: 600; color: var(--skm-label-3); padding: 4px 6px; border-bottom: .5px solid var(--skm-border-1); }
 .skm-plan td { padding: 4px 6px; border-bottom: .5px solid var(--skm-border-1); }
+.skm-discover-list { max-height: 320px; overflow-y: auto; margin-top: 4px; }
+
+/* ================= 0.9.0 科幻星图 ================= */
+.skm-root {
+  --skm-cyan: #22d3ee;
+  --skm-violet: #8b5cf6;
+  --skm-neon: #5eead4;
+  background-image:
+    radial-gradient(1100px 520px at 12% -8%, color-mix(in srgb, var(--skm-brand) 16%, transparent), transparent 62%),
+    radial-gradient(900px 460px at 92% 2%, color-mix(in srgb, var(--skm-violet) 14%, transparent), transparent 60%),
+    linear-gradient(color-mix(in srgb, var(--skm-label) 4%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--skm-label) 4%, transparent) 1px, transparent 1px);
+  background-size: auto, auto, 44px 44px, 44px 44px;
+  background-repeat: no-repeat, no-repeat, repeat, repeat;
+  background-attachment: local;
+}
+.skm-head h2 {
+  font-size: 22px;
+  letter-spacing: .06em;
+  background: linear-gradient(90deg, var(--skm-label) 10%, var(--skm-brand) 55%, var(--skm-violet) 95%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.skm-head .skm-meta { font-family: var(--skm-mono); font-size: 11.5px; letter-spacing: .02em; }
+.skm-btn.outline {
+  border: 1px solid color-mix(in srgb, var(--skm-brand) 32%, transparent);
+  background: color-mix(in srgb, var(--skm-layer-1) 62%, transparent);
+  backdrop-filter: blur(6px);
+}
+.skm-btn.primary {
+  background: linear-gradient(135deg, var(--skm-brand), var(--skm-violet));
+  box-shadow: 0 0 16px color-mix(in srgb, var(--skm-brand) 42%, transparent);
+}
+.skm-search { background: color-mix(in srgb, var(--skm-layer-1) 62%, transparent); backdrop-filter: blur(6px); }
+.skm-select { background: color-mix(in srgb, var(--skm-layer-1) 62%, transparent); }
+.skm-viewswitch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--skm-brand) 26%, var(--skm-border-2));
+  background: color-mix(in srgb, var(--skm-layer-1) 60%, transparent);
+}
+.skm-viewswitch .skm-btn { height: 24px; padding: 0 12px; border-radius: 999px; font-size: 11.5px; }
+.skm-viewswitch .skm-btn.primary { background: linear-gradient(135deg, var(--skm-brand), var(--skm-violet)); box-shadow: none; }
+
+.skm-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 14px;
+  margin-top: 18px;
+}
+.skm-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 14px 15px 13px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--skm-brand) 20%, var(--skm-border-1));
+  background: linear-gradient(160deg,
+    color-mix(in srgb, var(--skm-layer-1) 88%, transparent),
+    color-mix(in srgb, var(--skm-layer-2) 68%, transparent));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 16%, transparent), 0 6px 22px rgba(8, 12, 24, .10);
+  backdrop-filter: blur(10px);
+  cursor: pointer;
+  transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+.skm-card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--skm-cyan) 52%, var(--skm-brand));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--skm-cyan) 22%, transparent), 0 12px 32px color-mix(in srgb, var(--skm-brand) 20%, transparent);
+}
+.skm-card::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--skm-cyan) 70%, transparent), transparent);
+}
+.skm-card-top { display: flex; align-items: center; gap: 8px; }
+.skm-card-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--skm-cyan); box-shadow: 0 0 9px var(--skm-cyan); }
+.skm-card-dot.off { background: var(--skm-label-3); box-shadow: none; }
+.skm-card-dot.warn { background: var(--skm-warn); box-shadow: 0 0 9px var(--skm-warn); }
+.skm-card-dot.err { background: var(--skm-err); box-shadow: 0 0 9px var(--skm-err); }
+.skm-card-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--skm-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: .015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skm-card-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--skm-label-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.skm-card-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.skm-card-tag {
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--skm-brand) 26%, transparent);
+  color: var(--skm-label-2);
+  background: color-mix(in srgb, var(--skm-brand) 8%, transparent);
+}
+.skm-card-tag.warn { border-color: color-mix(in srgb, var(--skm-warn) 40%, transparent); color: var(--skm-warn); background: color-mix(in srgb, var(--skm-warn) 10%, transparent); }
+
+/* 深空星图：固定深色，不跟随宿主明暗——这是唯一的「沉浸区」 */
+.skm-mapwrap {
+  position: relative;
+  margin-top: 18px;
+  border-radius: 18px;
+  border: 1px solid rgba(90, 190, 255, .22);
+  background:
+    radial-gradient(760px 420px at 50% 46%, rgba(28, 96, 190, .30), transparent 68%),
+    radial-gradient(1100px 620px at 50% 108%, rgba(46, 210, 220, .18), transparent 62%),
+    radial-gradient(520px 320px at 8% 4%, rgba(122, 92, 255, .16), transparent 70%),
+    #05070f;
+  box-shadow: inset 0 0 120px rgba(8, 22, 48, .9), 0 24px 60px rgba(3, 6, 16, .45);
+  overflow: hidden;
+  isolation: isolate;
+}
+.skm-mapwrap::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    radial-gradient(circle at 12% 18%, rgba(255,255,255,.55) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 38% 72%, rgba(160,220,255,.45) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 66% 26%, rgba(255,255,255,.4) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 86% 64%, rgba(180,230,255,.5) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 24% 88%, rgba(255,255,255,.35) 0 1px, transparent 1.4px);
+  background-size: 220px 190px, 260px 240px, 300px 210px, 240px 280px, 200px 260px;
+  opacity: .5;
+  pointer-events: none;
+}
+.skm-map { display: block; width: 100%; height: auto; position: relative; z-index: 1; }
+.skm-map text { font-family: var(--skm-mono); }
+
+/* 节点 */
+.skm-map .skm-node { cursor: pointer; }
+.skm-map .skm-node.is-dim { opacity: .22; }
+.skm-map .skm-node-halo { opacity: .10; }
+.skm-map .skm-node-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skmPulse 3.4s ease-in-out infinite;
+}
+.skm-map .skm-node-ring { fill: none; stroke-width: 1; opacity: .55; }
+.skm-map .skm-node-core { transition: filter .18s ease, r .18s ease; }
+.skm-map .skm-node:hover .skm-node-core { filter: drop-shadow(0 0 10px currentColor) brightness(1.25); }
+.skm-map .skm-node-label {
+  font-size: 12.5px;
+  fill: rgba(219, 237, 255, .92);
+  letter-spacing: .01em;
+  paint-order: stroke;
+  stroke: rgba(5, 10, 24, .92);
+  stroke-width: 3.2px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  transition: fill .15s ease;
+}
+.skm-map .skm-node:hover .skm-node-label { fill: #eaf6ff; }
+
+/* 光纤：底层暗线 + 上层流动光点 */
+.skm-map .skm-edge-base { fill: none; stroke-linecap: round; }
+.skm-map .skm-edge-flow {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 2 16;
+  animation: skmFlow 2.4s linear infinite;
+}
+.skm-map .skm-edge.is-dim { opacity: .07; }
+@keyframes skmFlow { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -54; } }
+@keyframes skmPulse {
+  0%, 100% { opacity: .10; transform: scale(.86); }
+  50% { opacity: .30; transform: scale(1.28); }
+}
+
+/* 中心核心 */
+.skm-map .skm-core-aura {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skmCore 5.6s ease-in-out infinite;
+}
+.skm-map .skm-core-ring { fill: none; stroke: rgba(120, 205, 255, .28); stroke-dasharray: 1 9; }
+@keyframes skmCore {
+  0%, 100% { opacity: .55; transform: scale(1); }
+  50% { opacity: .9; transform: scale(1.09); }
+}
+/* 系统开了「减少动态效果」就停掉呼吸/流光：这不是装饰品，是有人会头晕。 */
+@media (prefers-reduced-motion: reduce) {
+  .skm-map .skm-edge-flow,
+  .skm-map .skm-node-pulse,
+  .skm-map .skm-core-aura { animation: none; }
+}
+.skm-map .skm-core-label {
+  fill: #dff1ff;
+  font-size: 12.5px;
+  letter-spacing: .18em;
+  text-anchor: middle;
+}
+.skm-map .skm-core-sub { fill: rgba(150, 196, 240, .7); font-size: 10px; letter-spacing: .1em; text-anchor: middle; }
+
+.skm-map .skm-cluster-count {
+  font-size: 17px;
+  font-weight: 600;
+  text-anchor: middle;
+  fill: #f4fbff;
+  pointer-events: none;
+}
+.skm-map .skm-dust circle { pointer-events: none; }
+
+/* 簇标签 */
+.skm-map .skm-cluster-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  fill: rgba(190, 226, 255, .84);
+  paint-order: stroke;
+  stroke: rgba(5, 10, 24, .92);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.skm-map .skm-cluster-bubble { cursor: pointer; pointer-events: all; transition: fill .18s ease, stroke .18s ease; }
+.skm-map .skm-cluster-bubble:hover { fill: rgba(170, 230, 255, .055); stroke: rgba(190, 238, 255, .28); stroke-width: 1px; }
+.skm-map .skm-cluster-bubble:focus { outline: none; stroke: rgba(210, 246, 255, .72); stroke-width: 1.5px; }
+.skm-map-legend {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 16px 13px;
+  font-size: 11px;
+  color: rgba(160, 200, 240, .62);
+  border-top: 1px solid rgba(90, 160, 230, .14);
+  position: relative;
+  z-index: 1;
+}
+.skm-map-crumb {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px 0;
+  font-size: 11.5px;
+  color: rgba(200, 226, 255, .8);
+  letter-spacing: .06em;
+  position: relative;
+  z-index: 1;
+}
+.skm-map-crumb .skm-btn { color: rgba(200, 226, 255, .82); }
+.skm-map-crumb .skm-btn:hover:not(:disabled) { background: rgba(90, 170, 255, .16); }
+.skm-map-hint { margin-left: auto; color: rgba(150, 190, 235, .55); }
+.skm-legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+.skm-legend-line { display: inline-block; width: 16px; height: 0; border-top: 1px solid currentColor; vertical-align: middle; margin-right: 5px; }
+
+.skm-drawer-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(5, 8, 15, .42);
+  backdrop-filter: blur(2px);
+}
+.skm-drawer {
+  width: min(720px, 100%);
+  height: 100%;
+  overflow: auto;
+  padding: 18px 20px 44px;
+  background: color-mix(in srgb, var(--dsw-alias-bg-module-platform, var(--skm-layer-1)) 94%, var(--skm-brand));
+  border-left: 1px solid color-mix(in srgb, var(--skm-cyan) 38%, transparent);
+  box-shadow: -22px 0 64px rgba(3, 6, 14, .38);
+}
+.skm-drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.skm-drawer-title { font-family: var(--skm-mono); font-size: 15.5px; font-weight: 600; letter-spacing: .02em; }
+.skm-drawer-desc { margin: 5px 0 12px; font-size: 12.5px; line-height: 1.6; color: var(--skm-label-2); }
+.skm-drawer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.skm-drawer .skm-detail { margin: 6px 0 0; padding: 0; border: none; background: transparent; }
 `;
       document.head.appendChild(style);
       return () => {
@@ -810,8 +1174,12 @@ window.__ModuleLoader__.load({
 
       const isDragSource = Boolean(drag && drag.key === key);
       const dropEdge = drag && drag.overKey === key && drag.key !== key ? drag.edge : null;
+      const sourceTone = props.source && props.source.status !== 'synced' && SOURCE_STATUS[props.source.status]
+        ? SOURCE_STATUS[props.source.status].tone
+        : null;
       const rowClass = [
         'skm-row',
+        sourceTone ? `src-${sourceTone}` : '',
         open ? 'open' : '',
         isDragSource ? 'dragging' : '',
         dropEdge === 'before' ? 'drop-before' : '',
@@ -865,6 +1233,13 @@ window.__ModuleLoader__.load({
                 skill.shadowed ? h('span', { className: 'skm-badge warn', title: skill.shadowedBy ? `被 ${skill.shadowedBy} 遮蔽` : '被同名副本遮蔽' }, '被遮蔽') : null,
                 skill.diagnostics && skill.diagnostics.length
                   ? h('span', { className: 'skm-badge muted' }, `${skill.diagnostics.length} 项提示`)
+                  : null,
+                // 工程来源状态：只有和工程绑定的技能才有，且"已同步"不占地方
+                props.source && props.source.status !== 'synced' && SOURCE_STATUS[props.source.status]
+                  ? h('span', {
+                      className: `skm-badge ${SOURCE_STATUS[props.source.status].tone}`,
+                      title: SOURCE_STATUS[props.source.status].hint,
+                    }, SOURCE_STATUS[props.source.status].label)
                   : null),
               h('span', { className: 'skm-desc', title: skill.description || '' }, skill.description || '（无描述）'),
               h('span', { className: 'skm-meta-line' }, meta))),
@@ -884,6 +1259,8 @@ window.__ModuleLoader__.load({
         revisionsFromDetail, onSelectRev, selectedRev, onExportRev, onRestore, onCompare,
         onFile, diff, cmp, annoOpen, onAnnoToggle, onAnnotate, current, onRefreshDetail,
         groups, groupOf, onAssignGroup,
+        // 工程来源（0.5.0）：未绑定时为 null，界面按老样子渲染
+        source, onSourcePlan, onSourceSync, onSourceUnbind, onSourceBind, onSourceFollow, onSourceUnfollow,
       } = props;
 
       const data = detailState && detailState.data;
@@ -932,7 +1309,41 @@ window.__ModuleLoader__.load({
             ? (state.matchesHead === null
                 ? '未建立基线'
                 : state.matchesHead ? '与最新版本一致' : '有未捕获的改动')
-            : '—')),
+            : '—'),
+          h('dt', null, '工程来源'),
+          source
+            ? h('dd', { className: 'mono', title: `${source.upstream.projectRoot}\\${source.upstream.relPath}` },
+                `${source.upstream.label} · ${source.upstream.relPath}`)
+            : h('dd', { style: { overflow: 'visible', whiteSpace: 'normal' } },
+                h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourceBind },
+                  h(IconLink, { size: 12 }), ' 绑定到工程'),
+                h('span', { style: { marginLeft: 8, fontSize: 11, color: 'var(--skm-label-3)' } },
+                  '绑定后，工程更新时这里会提醒你同步')),
+          source && source.inSkillsRoot === false
+            ? [h('dt', { key: 'wdt' }, ''), h('dd', { key: 'wdd', style: { fontSize: 11, color: 'var(--skm-warn)' } },
+                '这个技能不在用户级技能库 ~/.dsh/skills 下，先去工程来源里「拉取到 ~/.dsh/skills」再绑定。')]
+            : null,
+          source ? h('dt', null, '同步方式') : null,
+          source
+            ? h('dd', null, (BINDING_MODE_MAP[source.upstream.mode] || BINDING_MODE_MAP.sync).label)
+            : null,
+          source ? h('dt', null, '同步状态') : null,
+          source
+            ? h('dd', { style: { overflow: 'visible', whiteSpace: 'normal' } },
+                h('span', { className: `skm-badge ${SOURCE_STATUS[source.status].tone}`, title: source.hint },
+                  SOURCE_STATUS[source.status].label),
+                h('span', { style: { display: 'inline-flex', gap: 6, marginLeft: 8, verticalAlign: 'middle' } },
+                  h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourcePlan }, '差异'),
+                  source.upstream.mode === 'watch'
+                    ? h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourceUnfollow }, '取消跟随')
+                    : [
+                        source.canSync
+                          ? h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourceSync }, '同步')
+                          : null,
+                        h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourceFollow }, '跟随'),
+                      ],
+                  h(Btn, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: onSourceUnbind }, '解除')))
+            : null),
 
         parseError
           ? h('p', { className: 'skm-lede', style: { color: 'var(--skm-err)' } }, `frontmatter 不合法：${parseError.message}`)
@@ -977,10 +1388,8 @@ window.__ModuleLoader__.load({
       const { listData } = props;
       const invalid = (listData && listData.invalid) || [];
       const warnings = (listData && listData.warnings) || [];
-      const official = listData && listData.official;
       const overlay = (listData && listData.overlay) || {};
-      const divergence = official && official.available && official.items ? official.items : [];
-      const count = invalid.length + divergence.length + warnings.length;
+      const count = invalid.length + warnings.length;
       if (count === 0) return null;
 
       return h('details', { className: 'skm-diag' },
@@ -990,7 +1399,6 @@ window.__ModuleLoader__.load({
           h('span', { className: 'skm-diag-count' },
             [
               invalid.length ? `${invalid.length} 条被官方静默丢弃` : null,
-              divergence.length ? `${divergence.length} 处目录差异` : null,
               warnings.length ? `${warnings.length} 条扫描告警` : null,
             ].filter(Boolean).join(' · '))),
         h('div', { className: 'skm-diag-body' },
@@ -1004,14 +1412,6 @@ window.__ModuleLoader__.load({
                     h('code', { title: item.path }, item.path),
                     h('span', null, item.message)))))
             : null,
-          divergence.length
-            ? h('div', null,
-                h('h3', null, '磁盘清单与官方目录的差异'),
-                h('ul', { className: 'skm-diag-list' },
-                  divergence.map((item, index) => h('li', { key: index },
-                    h('code', null, item.name),
-                    h('span', null, item.detail)))))
-            : null,
           warnings.length
             ? h('div', null,
                 h('h3', null, '扫描告警'),
@@ -1024,6 +1424,1127 @@ window.__ModuleLoader__.load({
               `覆盖 provider：全局${overlay && overlay.global ? '已注册' : '未注册'}，agent 作用域 ${overlay ? overlay.scopes : 0} 个；生效覆盖 ${overlay && overlay.active ? overlay.active.length : 0} 条。`),
             h('p', { title: ((listData && listData.roots) || []).map((root) => root.dir).join('\n') },
               `扫描范围：${((listData && listData.roots) || []).map((root) => root.label || root.key).join('、') || '—'}`))));
+    }
+
+    /* ---------------- 0.9.0 协作星图 ---------------- */
+
+    function skillFamilyOf(name) {
+      const m = /^([a-z][a-z0-9]+)-/i.exec(String(name || ''));
+      return m ? m[1].toLowerCase() : null;
+    }
+
+    /** 把技能按「同分组 / 互相引用 / 同工程来源 / 命名族」归并成协作簇，供星图与卡片使用。 */
+    function deriveConstellations(skills, groupOf, sourceOf, groupName) {
+      const list = (skills || []).filter(Boolean);
+      const parent = list.map((_, i) => i);
+      const find = (i) => {
+        let cur = i;
+        while (parent[cur] !== cur) cur = parent[cur];
+        while (parent[i] !== cur) { const next = parent[i]; parent[i] = cur; i = next; }
+        return cur;
+      };
+      const union = (a, b) => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[rb] = ra; };
+      const edges = [];
+
+      // 1) 引用：一个技能在描述或正文里以 `$name` 点名了另一个技能，
+      //    或者描述里直接写了对方的名字（「转 srs-prototype-functional-tester 处理」）。
+      //    refs 由扫描阶段从 SKILL.md 正文抽出；没有这个字段的旧清单退回到只看描述。
+      const byLower = new Map();
+      list.forEach((skill, i) => byLower.set(String(skill.name || '').toLowerCase(), i));
+      list.forEach((skill, i) => {
+        const text = String(skill.description || '');
+        const refs = new Set((Array.isArray(skill.refs) ? skill.refs : []).map((r) => String(r || '').toLowerCase()));
+        list.forEach((other, j) => {
+          if (i === j) return;
+          const nm = String(other.name || '');
+          if (refs.has(nm.toLowerCase()) || text.includes('$' + nm)) {
+            edges.push({ from: i, to: j, kind: 'ref' });
+            union(i, j);
+            return;
+          }
+          if (nm.length < 4) return;
+          const escaped = nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp('(^|[^a-z0-9-])' + escaped + '($|[^a-z0-9-])', 'i');
+          if (re.test(text)) {
+            edges.push({ from: i, to: j, kind: 'ref' });
+            union(i, j);
+          }
+        });
+      });
+
+      // 2) 同分组
+      const groupMembers = new Map();
+      list.forEach((skill, i) => {
+        const gid = groupOf ? groupOf(skill) : null;
+        if (!gid || gid === UNGROUPED) return;
+        if (!groupMembers.has(gid)) groupMembers.set(gid, []);
+        groupMembers.get(gid).push(i);
+      });
+      groupMembers.forEach((members) => {
+        for (let k = 1; k < members.length; k++) {
+          edges.push({ from: members[0], to: members[k], kind: 'group' });
+          union(members[0], members[k]);
+        }
+      });
+
+      // 3) 同工程来源（绑定了同一个工程仓库）
+      const projectMembers = new Map();
+      list.forEach((skill, i) => {
+        const src = sourceOf ? sourceOf(skill) : null;
+        const key = src && (src.sourceKey || src.projectRoot || src.id);
+        if (!key) return;
+        if (!projectMembers.has(key)) projectMembers.set(key, []);
+        projectMembers.get(key).push(i);
+      });
+      projectMembers.forEach((members) => {
+        for (let k = 1; k < members.length; k++) {
+          edges.push({ from: members[0], to: members[k], kind: 'project' });
+        }
+      });
+
+      // 4) 命名族：design-* / database-* / demo-* 这类前缀相同的技能
+      const families = new Map();
+      list.forEach((skill, i) => {
+        const family = skillFamilyOf(skill.name);
+        if (!family) return;
+        if (!families.has(family)) families.set(family, []);
+        families.get(family).push(i);
+      });
+      families.forEach((members) => {
+        if (members.length < 2) return;
+        for (let k = 1; k < members.length; k++) union(members[0], members[k]);
+      });
+
+      const buckets = new Map();
+      list.forEach((skill, i) => {
+        const root = find(i);
+        if (!buckets.has(root)) buckets.set(root, []);
+        buckets.get(root).push(i);
+      });
+
+      // 5) 超大簇二次拆分。
+      //    并查集会把 design-* / srs-* / database-* / api-* 通过互相引用连成一整团：
+      //    29 个技能最后只剩 3 个团，单团十几颗星挤在半径 176 的圈里，标签必然糊成一片。
+      //    超过 MAX_CLUSTER 的桶先按命名族拆开，仍超限再按「引用 + 同分组」的子连通分量拆。
+      const MAX_CLUSTER = 6;
+      const splitBucket = (members) => {
+        if (members.length <= MAX_CLUSTER) return [members];
+        const byFam = new Map();
+        const rest = [];
+        members.forEach((i) => {
+          const fam = skillFamilyOf(list[i].name);
+          if (!fam) { rest.push(i); return; }
+          if (!byFam.has(fam)) byFam.set(fam, []);
+          byFam.get(fam).push(i);
+        });
+        if (byFam.size > 1) {
+          const parts = [...byFam.values()];
+          if (rest.length) parts.push(rest);
+          return parts.flatMap((part) => (part.length > MAX_CLUSTER ? splitBucket(part) : [part]));
+        }
+        // 只剩单一命名族（或全无族名）时，退到引用/同分组的子连通分量。
+        const idx = new Map(members.map((i, k) => [i, k]));
+        const local = members.map((_, k) => k);
+        const findL = (k) => {
+          while (local[k] !== k) { local[k] = local[local[k]]; k = local[k]; }
+          return k;
+        };
+        const unionL = (a, b) => { const ra = findL(a); const rb = findL(b); if (ra !== rb) local[rb] = ra; };
+        edges.forEach((e) => {
+          if (e.kind === 'project') return;
+          if (!idx.has(e.from) || !idx.has(e.to)) return;
+          unionL(idx.get(e.from), idx.get(e.to));
+        });
+        const sub = new Map();
+        members.forEach((i, k) => {
+          const r = findL(k);
+          if (!sub.has(r)) sub.set(r, []);
+          sub.get(r).push(i);
+        });
+        if (sub.size <= 1) return [members];
+        return [...sub.values()].flatMap((part) => (part.length > MAX_CLUSTER ? splitBucket(part) : [part]));
+      };
+
+      const parts = [];
+      buckets.forEach((members) => {
+        splitBucket(members).forEach((part) => parts.push(part));
+      });
+
+      const clusters = [];
+      const labelSeen = new Map();
+      let serial = 0;
+      parts.forEach((members) => {
+        serial += 1;
+        const gids = members.map((i) => (groupOf ? groupOf(list[i]) : null)).filter((g) => g && g !== UNGROUPED);
+        const sameGroup = gids.length === members.length && new Set(gids).size === 1 ? gids[0] : null;
+        const fams = members.map((i) => skillFamilyOf(list[i].name));
+        const sameFamily = fams.every(Boolean) && new Set(fams).size === 1 ? fams[0] : null;
+        let label;
+        if (sameGroup) label = groupName ? groupName(sameGroup) : sameGroup;
+        else if (members.length === 1) label = '独立技能';
+        else if (sameFamily) {
+          // 同一命名族被拆成多个子簇时，名字不能重复，否则图上两个团同名分不清。
+          label = `${sameFamily} 协作簇`;
+        }
+        else {
+          // 几个命名族凑在一起的簇：拿出现最多的两个族当名字（「design + srs 协作簇」），
+          // 比只给编号好认；成员都没有命名族时，退到最靠前的两个成员名。
+          const famCount = new Map();
+          fams.forEach((fam) => { if (fam) famCount.set(fam, (famCount.get(fam) || 0) + 1); });
+          const ranked = [...famCount.entries()]
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([fam]) => fam);
+          const byName = members.slice().sort((a, b) => String(list[a].name).localeCompare(String(list[b].name)));
+          const picks = ranked.length
+            ? ranked.slice(0, 2)
+            : byName.slice(0, 2).map((i) => String(list[i].name));
+          label = `${picks.join(' + ')} 协作簇`;
+        }
+        const seen = (labelSeen.get(label) || 0) + 1;
+        labelSeen.set(label, seen);
+        if (seen > 1 && label !== '独立技能') label = `${label} · ${seen}`;
+        clusters.push({
+          id: `c${serial}`,
+          label,
+          members: members.slice().sort((a, b) => String(list[a].name).localeCompare(String(list[b].name))),
+        });
+      });
+      clusters.sort((a, b) => b.members.length - a.members.length || String(a.label).localeCompare(String(b.label)));
+      // 「同工程」只用来连接独立技能：大面积共享同一工程时如果互相连线，会把整张图织成一团。
+      const sizeOf = new Map();
+      clusters.forEach((c) => c.members.forEach((i) => sizeOf.set(i, c.members.length)));
+      const keptEdges = edges.filter((e) => e.kind !== 'project' || (sizeOf.get(e.from) === 1 && sizeOf.get(e.to) === 1));
+      return { nodes: list, edges: keptEdges, clusters };
+    }
+
+    function layoutConstellations(derived) {
+      const W = 1000;
+      // 只有一团（下钻视图）时独占整幅：两列布局会把簇心推到左半边，右边空一大片。
+      const COLS = derived.clusters.length <= 1 ? 1 : 2;
+      const CELL_W = W / COLS;
+      const PAD_TOP = derived.clusters.length <= 1 ? 96 : 60;
+      const positions = new Array(derived.nodes.length).fill(null);
+      const placed = [];
+      const rows = [];
+      derived.clusters.forEach((cluster, ci) => {
+        const col = ci % COLS;
+        const row = Math.floor(ci / COLS);
+        if (!rows[row]) rows[row] = { height: 0 };
+        const n = cluster.members.length;
+        // 单团时半径按成员数放大：宽度全给这一团，圈再大也不会压到隔壁团。
+        const R = n <= 1 ? 0 : derived.clusters.length <= 1 ? Math.min(250, 96 + n * 16) : Math.min(196, 62 + n * 9);
+        const cx = col * CELL_W + CELL_W / 2;
+        rows[row].height = Math.max(rows[row].height, R * 2 + 118);
+        placed.push({ cluster, cx, R, row, n });
+      });
+      let top = PAD_TOP;
+      const rowTop = rows.map((r) => { const t = top; top += r.height; return t; });
+      placed.forEach((p) => {
+        const cy = rowTop[p.row] + rows[p.row].height / 2;
+        p.cy = cy;
+        p.cluster.members.forEach((nodeIdx, k) => {
+          if (p.n <= 1) { positions[nodeIdx] = { x: p.cx, y: cy }; return; }
+          // 人多时排两圈，外圈 62%，避免标签在圆周上挤成一排。
+          const outerCount = p.n > 11 ? Math.ceil(p.n * 0.62) : p.n;
+          const inOuter = k < outerCount;
+          const ringN = inOuter ? outerCount : p.n - outerCount;
+          const ringIdx = inOuter ? k : k - outerCount;
+          const radius = inOuter ? p.R : p.R * 0.5;
+          const angle = -Math.PI / 2 + (2 * Math.PI * ringIdx) / Math.max(1, ringN);
+          positions[nodeIdx] = { x: p.cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle) };
+        });
+      });
+      return { W, height: top + 26, positions, placed };
+    }
+
+    function nodeToneOf(skill, status) {
+      if (status && status.status === 'error') return 'err';
+      if (skill.shadowed || (skill.diagnostics && skill.diagnostics.length)) return 'warn';
+      if (status && ['upstream-changed', 'conflict', 'local-changed', 'missing-installed'].includes(status.status)) return 'warn';
+      if (status && status.status === 'missing-upstream') return 'off';
+      if (skill.policyId === 'disabled') return 'off';
+      return 'ok';
+    }
+
+    /*
+     * 总览：多团星云。每个簇是一团，团心铺在一个球壳上（斐波那契球均匀分布），
+     * 簇内节点在团心周围小范围散开。渲染时绕 Y 轴旋转后投影，越近越大越清晰，
+     * 越远越小越模糊——景深本身就是「信息层级」，不用再靠颜色区分主次。
+     */
+    function layoutNebula(derived) {
+      const W = 1000;
+      const H = 700;
+      // 单成员技能不各自成团，合成一团「独立技能」，否则画面被一堆同样的标签占满。
+      const grouped = [];
+      const singles = [];
+      derived.clusters.forEach((cluster) => {
+        if (cluster.members.length === 1) singles.push(cluster.members[0]);
+        else grouped.push(cluster);
+      });
+      const clusters = grouped.slice();
+      if (singles.length) {
+        clusters.push({ id: 'solo', label: '独立技能', members: singles.slice(), solo: true });
+      }
+      const n = Math.max(1, clusters.length);
+      const golden = Math.PI * (1 + Math.sqrt(5));
+      const rnd = (seed) => {
+        const v = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+        return v - Math.floor(v);
+      };
+      // 每团的外圈半径先定下来，团心排布要靠它做避让。
+      // 外圈半径要跟得上标签宽度：8 个成员的团按旧公式只有 117，
+      // 一圈五个标签（每个约 100 宽）就必然压字，所以系数和上限都放宽。
+      const outerOf = (m) => (m > 1 ? Math.min(n <= 4 ? 124 : 176, 46 + Math.sqrt(m) * 32) : 0);
+      const outers = clusters.map((c) => outerOf(c.members.length));
+      // 团心沿椭圆环均分：团与团才成三角/环形分布，不会被撑成一条竖线或金字塔。
+      // 环半径不能拍一个常数——8 个团挤在 R=250 的环上，相邻团心弦长只有 ~190，
+      // 而大团外圈就有 134，必然叠成一坨。所以按「相邻弦长 ≥ 两个外圈 + 缝」反推半径。
+      const maxOuter = outers.reduce((a, b) => Math.max(a, b), 0);
+      const chordNeed = maxOuter * 2 + 48;
+      const R = n <= 1 ? 0 : Math.max(
+        n <= 2 ? 176 : n <= 5 ? 262 : 250,
+        chordNeed / (2 * Math.sin(Math.PI / n)),
+      );
+      // 椭圆压到 0.78：包围盒比例贴近 1000×700，同时纵向弦长不至于短到叠在一起。
+      const squash = 0.78;
+      // 最大的团先排，且落在环的右下起点上，视觉重心才稳（不会压住标题方向）。
+      const order = clusters
+        .map((cluster, i) => ({ cluster, i, w: cluster.members.length }))
+        .sort((a, b) => b.w - a.w);
+      const slotOf = new Map(order.map((item, k) => [item.i, k]));
+      const centers = clusters.map((cluster, i) => {
+        const k = slotOf.get(i) || 0;
+        const angle = -Math.PI / 2 + 0.42 + (2 * Math.PI * k) / n;
+        const rad = R * (0.9 + rnd(i * 5.1) * 0.16);
+        const big = Math.min(1, cluster.members.length / 12);
+        return {
+          x: Math.cos(angle) * rad * (1 - big * 0.12),
+          y: Math.sin(angle) * rad * squash * (1 - big * 0.12),
+          z: Math.sin(angle * 1.7) * rad * 0.42,
+          angle,
+        };
+      });
+      // 圆盘避让：两团外圈相加再留 34 的缝，谁被压就往反方向退，迭代几次就散开了。
+      for (let pass = 0; pass < 60; pass += 1) {
+        let moved = false;
+        for (let a = 0; a < n; a += 1) {
+          for (let b = a + 1; b < n; b += 1) {
+            const ca = centers[a]; const cb = centers[b];
+            let dx = cb.x - ca.x; let dy = cb.y - ca.y;
+            const need = outers[a] + outers[b] + 40;
+            let dist = Math.hypot(dx, dy);
+            if (dist >= need) continue;
+            if (dist < 0.001) { dx = 1; dy = 0.4; dist = 1.077; }
+            const push = (need - dist) / 2 + 0.6;
+            const ux = dx / dist; const uy = dy / dist;
+            ca.x -= ux * push; ca.y -= uy * push;
+            cb.x += ux * push; cb.y += uy * push;
+            moved = true;
+          }
+        }
+        // 拉回盘内，避免越推越远跑出画布。
+        // 上限要跟着团的尺寸走：外圈已经到 176 时还按 372/258 夹，
+        // 就等于把刚推开的团又挤回中间，画面上就是一坨叠一坨。
+        const limX = Math.max(372, (maxOuter + 40) * 1.9);
+        const limY = Math.max(258, (maxOuter + 40) * 1.25);
+        centers.forEach((c) => {
+          if (Math.abs(c.x) > limX) { c.x = Math.sign(c.x) * limX; moved = true; }
+          if (Math.abs(c.y) > limY) { c.y = Math.sign(c.y) * limY; moved = true; }
+        });
+        if (!moved) break;
+      }
+      const points = new Array(derived.nodes.length).fill(null);
+      clusters.forEach((cluster, ci) => {
+        const c = centers[ci];
+        const m = cluster.members.length;
+        // 团内分两圈：外圈放多数，内圈补位。半径按 sqrt(m) 长，人多了才外扩。
+        const outer = outers[ci];
+        const inner = outer * 0.52;
+        const outerCount = m <= 1 ? 0 : m > 7 ? Math.ceil(m * 0.62) : m;
+        cluster.members.forEach((nodeIdx, k) => {
+          const onOuter = k < outerCount;
+          const ringN = onOuter ? outerCount : Math.max(1, m - outerCount);
+          const ringIdx = onOuter ? k : k - outerCount;
+          const rad = onOuter ? outer : inner;
+          const tilt = rnd(nodeIdx) * 0.9 - 0.45;
+          const angle = -Math.PI / 2 + (2 * Math.PI * ringIdx) / ringN + tilt * 0.34;
+          points[nodeIdx] = {
+            x: c.x + rad * Math.cos(angle),
+            // 纵向压到 0.74：压太扁（0.66）时上下相邻的标签会顶在一起。
+            y: c.y + rad * Math.sin(angle) * 0.74,
+            z: c.z + Math.sin(angle * 1.7) * rad * 0.5,
+            cluster: ci,
+          };
+        });
+      });
+      // 自适应铺满：算一次包围盒，把整团缩放平移到画布安全区。
+      // 只有一团时也不会缩在中间一小块，团多时也不会溢出。
+      const allX = [];
+      const allY = [];
+      centers.forEach((c) => { allX.push(c.x); allY.push(c.y); });
+      points.forEach((p) => { if (p) { allX.push(p.x); allY.push(p.y); } });
+      const minX = Math.min(...allX); const maxX = Math.max(...allX);
+      const minY = Math.min(...allY); const maxY = Math.max(...allY);
+      // 包围盒只含圆心，但真实占位还包括节点光晕（约 15）、光纤弯曲和下方标签
+      // （最长约 110 宽、13 高）。把这些按屏幕像素并进 span，归一化后才是视觉贴合，
+      // 而不是圆心贴合、边缘被裁。
+      const padX = 46;      // 画布自身留白
+      const padTop = 34;
+      const padBottom = 62;
+      const glyphX = 62;    // 标签半宽 + 节点半径
+      const glyphTop = 18;  // 光晕上沿
+      const glyphBottom = 30; // 标签下沿
+      const spanX = Math.max(1, maxX - minX) + glyphX * 2;
+      const spanY = Math.max(1, maxY - minY) + glyphTop + glyphBottom;
+      const fit = Math.min(
+        Math.max(1, W - padX * 2) / spanX,
+        Math.max(1, H - padTop - padBottom) / spanY,
+      );
+      // 下限压到 0.5：团多、环大时宁可整体缩一点，也不能夹在 0.7 让画面溢出画布。
+      const scale = Math.max(0.5, Math.min(3.6, fit));
+      const cx0 = (minX + maxX) / 2;
+      // 上下留白不等（标签在节点下方），所以中心要往留白少的一侧偏。
+      const cy0 = (minY + maxY) / 2 - (padBottom - padTop) / 2 / scale;
+      const place = (p) => ({
+        // 默认视角 rot.y≈0.6，绕 Y 轴转会把横向压到 cos(0.6)≈0.83，
+        // 所以横向多给一点，转起来才不显得左右空。
+        x: (p.x - cx0) * scale * 1.16,
+        y: (p.y - cy0) * scale,
+        z: p.z * scale,
+      });
+      centers.forEach((c, i) => { centers[i] = { ...c, ...place(c) }; });
+      points.forEach((p, i) => { if (p) points[i] = { ...p, ...place(p) }; });
+      return { W, H, centers, points, clusters, scale };
+    }
+
+    /** 3D → 屏幕。k 是透视系数：>1 在前，<1 在后。 */
+    function projectPoint(p, rotY, rotX) {
+      const cy = Math.cos(rotY); const sy = Math.sin(rotY);
+      const x1 = p.x * cy + p.z * sy;
+      const z1 = -p.x * sy + p.z * cy;
+      const cx = Math.cos(rotX); const sx = Math.sin(rotX);
+      const y1 = p.y * cx - z1 * sx;
+      const z2 = p.y * sx + z1 * cx;
+      const k = 1 - z2 / 2600;
+      return {
+        x: 500 + x1 * k,
+        y: 348 + y1 * k,
+        k,
+        depth: z2,
+      };
+    }
+
+    /** 让某个 3D 点转到正前方（x≈0、离观察者最近）所需的角度。 */
+    function angleFacing(p) {
+      return Math.atan2(-p.x, p.z) + Math.PI;
+    }
+
+    /* 总览标签的字号（SVG 单位，随 viewBox 缩放）。估宽和 CSS 里的 .skm-node-label 要一起改。 */
+    const LABEL_FONT = 12.5;
+    const TITLE_FONT = 12.5;
+    /* 工具条在 1000×700 的画布上约占顶部 44 个单位（11px 内边距 + 按钮高度，按画布缩放折算）。 */
+    const CRUMB_INSET = 44;
+
+    /** SVG 里拿不到真实字宽：按字号估——CJK 一个字宽，其余按 0.6 个字宽。 */
+    function textWidth(text, font, tracking = 0) {
+      let w = 0;
+      for (const ch of String(text || '')) w += font * (ch.charCodeAt(0) > 255 ? 1 : 0.6) + tracking;
+      return w;
+    }
+
+    /**
+     * 总览标签排位。纯函数，不碰 DOM，方便直接测「任何角度下标签都不叠」。
+     *
+     * 规则：
+     *  - 先让近景的星占住自己的位置，标签不能压在别的星上；
+     *  - 簇名先排（成员标签要绕开它）：挂在整簇最上方或最下方，都不行就左右，再不行挑压住最少的；
+     *  - 成员标签按「离视角近的先挑」，每簇最多 maxPerCluster 个，8 个候选位都排不下就不画：
+     *    总览宁可少一个名字，也不要两个名字叠成一团；
+     *  - 悬停 / 固定的星不受预算限制，实在排不下也照画（这是用户正指着的星）。
+     *
+     * @param {object} p
+     * @param {Array<{x:number,y:number}>} p.screen   每颗星的屏幕坐标，按节点下标取
+     * @param {number[]} p.order                       绘制顺序（远 → 近）
+     * @param {Array} p.clusters                       总览里的团（下钻用的簇与总览团一一对应）
+     * @param {Array<{ci:number,s:{x:number,y:number}}>} p.centers  各团团心的屏幕坐标
+     * @param {Map<number,number>} p.clusterOfNode    节点下标 → 团下标
+     * @param {number} p.W @param {number} p.H         画布尺寸
+     * @param {(i:number)=>number} p.nearOf           节点下标 → 离视角的近处程度 0–1
+     * @param {(name:string)=>number} p.widthOf       成员名估宽
+     * @param {(label:string)=>number} [p.titleWidthOf] 簇名估宽
+     * @param {number|null} p.pinned @param {number|null} p.hover
+     * @returns {{labelAt: Map<number, {x,y,anchor,box}>, titleAt: Map<number, {x,y}>}}
+     */
+    function placeOverviewLabels({
+      screen, order, clusters, centers, clusterOfNode, W, H, nearOf, widthOf, titleWidthOf,
+      pinned = null, hover = null, threshold = 0.72, maxPerCluster = 4,
+      inset = null,
+    }) {
+      const PAD = 4;
+      const LINE = 16;
+      // 画布顶部盖着一行工具条（簇数、暂停、重置），标签和簇名都不要钻到它下面去。
+      const top = inset && inset.top ? inset.top : 0;
+      const overlaps = (a, b) => overlapArea(a, b) > 0;
+      const inside = (b) => b.x0 >= PAD && b.x1 <= W - PAD && b.y0 >= PAD + top && b.y1 <= H - PAD;
+      const clear = (b, taken) => inside(b) && !taken.some((o) => overlaps(b, o));
+      const measure = titleWidthOf || ((text) => textWidth(text, TITLE_FONT, 0.8) * 1.08);
+      const taken = [];
+      const labelAt = new Map();
+      const titleAt = new Map();
+
+      // 1) 近景的星占位（远景的星又小又虚，不占）。
+      order.forEach((i) => {
+        const s = screen[i];
+        const near = nearOf(i);
+        if (!s || near < 0.3) return;
+        const r = 2.6 + 4.6 * near;
+        taken.push({ x0: s.x - r - 2, x1: s.x + r + 2, y0: s.y - r - 2, y1: s.y + r + 2 });
+      });
+
+      // 2) 簇名
+      (centers || []).forEach(({ ci, s }) => {
+        const cluster = clusters[ci];
+        if (!cluster) return;
+        let topY = s.y;
+        let botY = s.y;
+        cluster.members.forEach((idx) => {
+          const p = screen[idx];
+          if (!p) return;
+          topY = Math.min(topY, p.y);
+          botY = Math.max(botY, p.y);
+        });
+        const half = measure(`${cluster.label} · ${cluster.members.length}`) / 2 + 3;
+        const cx = Math.max(half + 6, Math.min(W - half - 6, s.x));
+        const centeredAt = (x, y) => ({ x, y, box: { x0: x - half, x1: x + half, y0: y - 13, y1: y + 5 } });
+        const sideAt = (dir) => centeredAt(s.x + dir * (half + 22), s.y + 4);
+        const options = [centeredAt(cx, topY - 16), centeredAt(cx, botY + 26), sideAt(-1), sideAt(1)];
+        let picked = options.find((o) => clear(o.box, taken));
+        if (!picked) {
+          // 都被占：留在画布内的候选里，挑压住别人最少的一个；团名不能丢。
+          const inCanvas = options.filter((o) => inside(o.box));
+          const pool = inCanvas.length ? inCanvas : options.slice(0, 1);
+          picked = pool.reduce((best, o) => (sumOverlap(o.box, taken) < sumOverlap(best.box, taken) ? o : best), pool[0]);
+        }
+        titleAt.set(ci, { x: picked.x, y: picked.y });
+        taken.push(clampBox(picked.box, W, H, PAD));
+      });
+
+      // 3) 成员标签：悬停 / 固定优先，其余按近处程度，且每簇有预算。
+      const shownPerCluster = new Map();
+      order
+        .filter((i) => screen[i] && (nearOf(i) > threshold || pinned === i || hover === i))
+        .sort((a, b) => Number(b === pinned || b === hover) - Number(a === pinned || a === hover) || nearOf(b) - nearOf(a))
+        .forEach((i) => {
+          const forced = pinned === i || hover === i;
+          const ci = clusterOfNode.get(i) || 0;
+          if (!forced && (shownPerCluster.get(ci) || 0) >= maxPerCluster) return;
+          const s = screen[i];
+          const r = 2.6 + 4.6 * nearOf(i);
+          const w = widthOf(i);
+          const boxOf = (c) => {
+            const x0 = c.anchor === 'middle' ? c.x - w / 2 : c.anchor === 'end' ? c.x - w : c.x;
+            return { x0, x1: x0 + w, y0: c.y - 13, y1: c.y + 4 };
+          };
+          const candidates = [
+            { x: s.x, y: s.y + r + LINE, anchor: 'middle' },
+            { x: s.x, y: s.y - r - 9, anchor: 'middle' },
+            { x: s.x + r + 9, y: s.y + 4, anchor: 'start' },
+            { x: s.x - r - 9, y: s.y + 4, anchor: 'end' },
+            { x: s.x, y: s.y + r + LINE + 15, anchor: 'middle' },
+            { x: s.x, y: s.y - r - 9 - 15, anchor: 'middle' },
+            { x: s.x + r + 9, y: s.y + r + LINE, anchor: 'start' },
+            { x: s.x - r - 9, y: s.y + r + LINE, anchor: 'end' },
+          ];
+          let picked = null;
+          for (const cand of candidates) {
+            const box = boxOf(cand);
+            if (clear(box, taken)) { picked = { ...cand, box }; break; }
+          }
+          if (!picked && !forced) return; // 排不下就不画，不叠在别人身上
+          if (!picked) picked = { ...candidates[0], box: boxOf(candidates[0]) };
+          taken.push(picked.box);
+          labelAt.set(i, picked);
+          shownPerCluster.set(ci, (shownPerCluster.get(ci) || 0) + 1);
+        });
+      return { labelAt, titleAt };
+    }
+
+    function overlapArea(a, b) {
+      return Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0))
+        * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+    }
+
+    function sumOverlap(box, taken) {
+      return taken.reduce((sum, o) => sum + overlapArea(box, o), 0);
+    }
+
+    function clampBox(b, W, H, pad) {
+      return {
+        x0: Math.max(pad, b.x0), x1: Math.min(W - pad, b.x1),
+        y0: Math.max(pad, b.y0), y1: Math.min(H - pad, b.y1),
+      };
+    }
+
+    function StarMap(props) {
+      const { skills, groupOf, groupName, statusOf, sourceOf, onOpen, query } = props;
+      const [hover, setHover] = useState(null);
+      const [zoomId, setZoomId] = useState(null);
+      // 默认视角别转太侧：rot.y 越大，横向被 cos 压得越扁，两侧就空。
+      const [rot, setRot] = useState({ x: -0.14, y: 0.34 });
+      const rotRef = useRef(rot);
+      const spinRef = useRef({ vx: 0, vy: 0.0018 });
+      const dragRef = useRef(null);
+      const clickGuardRef = useRef({ moved: false, at: 0 });
+      const flyRef = useRef(null);
+      const locateUntilRef = useRef(0);
+      const [pinned, setPinned] = useState(null);
+      const [dragging, setDragging] = useState(false);
+      const [spinPaused, setSpinPaused] = useState(false);
+      const derived = useMemo(
+        () => deriveConstellations(skills, groupOf, sourceOf, groupName),
+        [skills, groupOf, sourceOf, groupName],
+      );
+
+      // 星图布局要先算：下钻要按「画出来的团」找，否则总览里合成的「独立技能」团点不进去。
+      const nebula = useMemo(() => layoutNebula(derived), [derived]);
+
+      // 下钻：只保留这个簇的成员和簇内连线
+      const zoomed = useMemo(() => {
+        if (!zoomId) return null;
+        const cluster = nebula.clusters.find((c) => c.id === zoomId);
+        if (!cluster) return null;
+        const indexOf = new Map(cluster.members.map((idx, k) => [idx, k]));
+        return {
+          cluster,
+          nodes: cluster.members.map((idx) => derived.nodes[idx]),
+          edges: derived.edges
+            .filter((e) => indexOf.has(e.from) && indexOf.has(e.to))
+            .map((e) => ({ ...e, from: indexOf.get(e.from), to: indexOf.get(e.to) })),
+        };
+      }, [derived, nebula, zoomId]);
+
+      const focusLayout = useMemo(() => {
+        if (!zoomed) return null;
+        return layoutConstellations({
+          nodes: zoomed.nodes,
+          edges: zoomed.edges,
+          clusters: [{ id: 'focus', label: zoomed.cluster.label, members: zoomed.nodes.map((_, k) => k) }],
+        });
+      }, [zoomed]);
+      const [tick, setTick] = useState(0);
+
+      // 自转 + 惯性：一直慢转，拖拽时接管，松手后按甩出的速度继续转并慢慢衰减。
+      useEffect(() => {
+        let raf = 0;
+        let last = performance.now();
+        const loop = (now) => {
+          const dt = Math.min(48, now - last) / 16.67;
+          last = now;
+          const spin = spinRef.current;
+          if (!spinPaused && !dragRef.current && Date.now() > locateUntilRef.current) {
+            spin.vy += (0.0018 - spin.vy) * 0.012 * dt;
+            spin.vx *= Math.pow(0.985, dt);
+            const next = { x: rotRef.current.x + spin.vx * dt, y: rotRef.current.y + spin.vy * dt };
+            const limit = 0.72;
+            next.x = Math.max(-limit, Math.min(limit, next.x));
+            rotRef.current = next;
+          }
+          setRot(rotRef.current);
+          raf = requestAnimationFrame(loop);
+        };
+        raf = requestAnimationFrame(loop);
+        return () => cancelAnimationFrame(raf);
+      }, [spinPaused]);
+
+      // 搜索定位：把命中的技能转到正前方（飞过去，不是瞬移）。
+      useEffect(() => {
+        const needle = String(query || '').trim().toLowerCase();
+        if (!needle) { setPinned(null); return; }
+        const hit = derived.nodes.findIndex((s) => String(s.name || '').toLowerCase().includes(needle));
+        if (hit < 0) return;
+        setPinned(hit);
+        const p = nebula.points[hit];
+        if (!p) return;
+        const target = { x: -0.12, y: angleFacing(p) };
+        flyRef.current = { from: { ...rotRef.current }, to: target, t: 0 };
+        locateUntilRef.current = Date.now() + 3600;
+      }, [query, derived, nebula]);
+
+      useEffect(() => {
+        if (!flyRef.current) return;
+        let raf = 0;
+        const step = () => {
+          const fly = flyRef.current;
+          if (!fly) return;
+          fly.t = Math.min(1, fly.t + 0.045);
+          const e = 1 - Math.pow(1 - fly.t, 3);
+          const next = {
+            x: fly.from.x + (fly.to.x - fly.from.x) * e,
+            y: fly.from.y + (fly.to.y - fly.from.y) * e,
+          };
+          rotRef.current = next;
+          spinRef.current = { vx: 0, vy: 0 };
+          setRot(next);
+          if (fly.t < 1) raf = requestAnimationFrame(step);
+          else flyRef.current = null;
+        };
+        raf = requestAnimationFrame(step);
+        return () => cancelAnimationFrame(raf);
+      }, [query, derived, nebula]);
+
+      const activeNodes = zoomed ? zoomed.nodes : derived.nodes;
+      const activeEdges = zoomed ? zoomed.edges : derived.edges;
+      const positions = zoomed ? focusLayout.positions : null;
+      const neighbors = useMemo(() => {
+        const set = new Set();
+        if (hover === null) return set;
+        activeEdges.forEach((e) => {
+          if (e.from === hover) set.add(e.to);
+          if (e.to === hover) set.add(e.from);
+        });
+        return set;
+      }, [activeEdges, hover]);
+
+      const trim = (from, to, r) => {
+        const dx = to.x - from.x; const dy = to.y - from.y;
+        const d = Math.hypot(dx, dy) || 1;
+        return { x: to.x - (dx / d) * r, y: to.y - (dy / d) * r };
+      };
+      const shortName = (name, max = 18) => (String(name || '').length > max ? String(name).slice(0, max - 1) + '…' : name);
+      // SVG 里拿不到真实字宽，按 10.5px 等宽字体的平均字宽估一半宽度，用于把标签夹在画布内。
+      const labelHalfW = (name) => (shortName(name).length * 6.4) / 2;
+      const toneColor = { ok: '#3fe3ff', off: '#5d7186', warn: '#ffc14d', err: '#ff6b81' };
+      const HUES = ['#ff5ea8', '#3fe3ff', '#5affc0', '#ffd166', '#a78bfa', '#ff8f5e', '#4dd8ff', '#c8ff5e'];
+      const hueOf = (i) => HUES[i % HUES.length];
+      const fiber = (key, a, b, color, opts) => {
+        const o = opts || {};
+        const dx = b.x - a.x; const dy = b.y - a.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const bend = o.bend === undefined ? Math.min(96, len * 0.28) : o.bend;
+        const ox = (-dy / len) * bend; const oy = (dx / len) * bend;
+        const d = `M${a.x},${a.y} Q${(a.x + b.x) / 2 + ox},${(a.y + b.y) / 2 + oy} ${b.x},${b.y}`;
+        return [
+          h('path', { key: key + '-b', className: 'skm-edge-base', d, stroke: color, strokeWidth: o.w || 1.1, opacity: o.dim ? 0.05 : (o.baseOpacity || 0.2) }),
+          h('path', { key: key + '-f', className: 'skm-edge-flow', d, stroke: color, strokeWidth: o.w ? o.w + 0.8 : 1.7, opacity: o.dim ? 0.06 : (o.flowOpacity || 0.85) }),
+        ];
+      };
+      const nodeEl = (skill, pos, i, dim, hue, side) => {
+        const tone = toneColor[nodeToneOf(skill, statusOf ? statusOf(skill) : null)] || toneColor.ok;
+        const color = hue || tone;
+        // 标签按所在方位左右摆，避免星云里一排标签互相压。
+        const dir = side === undefined ? 0 : side;
+        const lx = dir > 0.28 ? pos.x + 11 : dir < -0.28 ? pos.x - 11 : pos.x;
+        const ly = Math.abs(dir) > 0.28 ? pos.y + 3.5 : pos.y + 21;
+        const anchor = dir > 0.28 ? 'start' : dir < -0.28 ? 'end' : 'middle';
+        return h('g', {
+          key: 'node-' + i,
+          className: 'skm-node' + (dim ? ' is-dim' : ''),
+          onClick: () => onOpen(skill),
+          onMouseEnter: () => setHover(i),
+          onMouseLeave: () => setHover(null),
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': `查看 ${skill.name} 详情`,
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(skill); }
+          },
+        },
+          h('title', null, `${skill.name}\n${skill.description || ''}`),
+          h('circle', { className: 'skm-node-halo skm-node-pulse', cx: pos.x, cy: pos.y, r: 15, fill: color, style: { animationDelay: `${(i % 7) * 0.42}s` } }),
+          h('circle', { className: 'skm-node-ring', cx: pos.x, cy: pos.y, r: 9.5, stroke: color }),
+          h('circle', { className: 'skm-node-core', cx: pos.x, cy: pos.y, r: 5.2, fill: color, stroke: 'rgba(255,255,255,.8)', strokeWidth: 0.8 }),
+          h('text', { className: 'skm-node-label', x: lx, y: ly, textAnchor: anchor }, shortName(skill.name)));
+      };
+
+      const children = [];
+      children.push(h('defs', { key: 'defs' },
+        h('radialGradient', { id: 'skmCoreGrad', key: 'g1' },
+          h('stop', { offset: '0%', stopColor: '#ffffff', stopOpacity: 0.95 }),
+          h('stop', { offset: '34%', stopColor: '#8ff0ff', stopOpacity: 0.85 }),
+          h('stop', { offset: '72%', stopColor: '#2b7bff', stopOpacity: 0.4 }),
+          h('stop', { offset: '100%', stopColor: '#0a2a6b', stopOpacity: 0 })),
+        h('radialGradient', { id: 'skmCoreAura', key: 'g2' },
+          h('stop', { offset: '0%', stopColor: '#7fe3ff', stopOpacity: 0.5 }),
+          h('stop', { offset: '55%', stopColor: '#2f6bff', stopOpacity: 0.16 }),
+          h('stop', { offset: '100%', stopColor: '#0a1030', stopOpacity: 0 })),
+        h('filter', { id: 'skmGlow', key: 'f1', x: '-90%', y: '-90%', width: '280%', height: '280%' },
+          h('feGaussianBlur', { stdDeviation: 3.2, result: 'blur' }),
+          h('feMerge', null, h('feMergeNode', { in: 'blur' }), h('feMergeNode', { in: 'SourceGraphic' }))),
+        h('filter', { id: 'skmBlurMid', key: 'f2', x: '-60%', y: '-60%', width: '220%', height: '220%' },
+          h('feGaussianBlur', { stdDeviation: 0.7 })),
+        h('filter', { id: 'skmBlurFar', key: 'f3', x: '-60%', y: '-60%', width: '220%', height: '220%' },
+          h('feGaussianBlur', { stdDeviation: 1.6 })),
+        h('marker', { id: 'skm-arrow', key: 'm1', viewBox: '0 0 8 8', refX: 7, refY: 4, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' },
+          h('path', { d: 'M0,0 L8,4 L0,8 z', fill: '#a78bfa' }))));
+
+      if (zoomed) {
+        // 簇内：核心居中 + 节点环绕 + 光纤引用
+        const p = focusLayout.placed[0];
+        const hub = p ? { x: p.cx, y: p.cy } : { x: 500, y: 320 };
+        if (p && p.n > 1) {
+          children.push(h('circle', { key: 'ring-a', className: 'skm-core-ring', cx: p.cx, cy: p.cy, r: p.R + 34 }));
+          children.push(h('circle', { key: 'ring-b', className: 'skm-core-ring', cx: p.cx, cy: p.cy, r: p.R - 26, style: { strokeDasharray: '1 14' } }));
+        }
+        children.push(h('circle', { key: 'hub-aura', className: 'skm-core-aura', cx: hub.x, cy: hub.y, r: 74, fill: 'url(#skmCoreAura)' }));
+        children.push(h('circle', { key: 'hub-core', cx: hub.x, cy: hub.y, r: 26, fill: 'url(#skmCoreGrad)', filter: 'url(#skmGlow)' }));
+        // 标签放到核心光晕的外沿：压在光球上会被亮光吃掉笔画。
+        children.push(h('text', { key: 'hub-label', className: 'skm-core-label', x: hub.x, y: hub.y + 72 }, shortName(zoomed.cluster.label)));
+        children.push(h('text', { key: 'hub-sub', className: 'skm-core-sub', x: hub.x, y: hub.y + 88 }, `${zoomed.nodes.length} 个技能`));
+        activeNodes.forEach((skill, i) => {
+          const pos = positions[i];
+          if (!pos) return;
+          const color = hueOf(i);
+          const dim = hover !== null && hover !== i && !neighbors.has(i);
+          children.push(...fiber('spoke-' + i, hub, trim(hub, pos, 28), color, { bend: 12, baseOpacity: 0.16, flowOpacity: 0.5, dim }));
+        });
+        activeEdges.forEach((edge, ei) => {
+          const a = positions[edge.from]; const b0 = positions[edge.to];
+          if (!a || !b0) return;
+          const b = trim(a, b0, 12);
+          const dim = hover !== null && hover !== edge.from && hover !== edge.to;
+          const color = edge.kind === 'ref' ? '#a78bfa' : edge.kind === 'group' ? '#3fe3ff' : '#5affc0';
+          children.push(...fiber('edge-' + ei, a, b, color, {
+            bend: edge.kind === 'ref' ? Math.min(70, Math.hypot(b.x - a.x, b.y - a.y) * 0.22) : 0,
+            w: edge.kind === 'ref' ? 1.4 : 1,
+            baseOpacity: edge.kind === 'ref' ? 0.34 : 0.18,
+            flowOpacity: edge.kind === 'ref' ? 0.95 : 0.6,
+            dim,
+          }));
+        });
+        activeNodes.forEach((skill, i) => {
+          const pos = positions[i];
+          if (!pos) return;
+          children.push(nodeEl(skill, pos, i, hover !== null && hover !== i && !neighbors.has(i), hueOf(i)));
+        });
+      } else {
+        // 总览：多团星云绕 Y 轴自转，远的虚、近的实，团心是引力核
+        const screen = nebula.points.map((p) => (p ? projectPoint(p, rot.y, rot.x) : null));
+        const clusterOfNode = new Map();
+        nebula.clusters.forEach((c, ci) => c.members.forEach((idx) => clusterOfNode.set(idx, ci)));
+        const depthOf = (i) => (screen[i] ? screen[i].depth : 0);
+
+        // 团心光晕：按深度排序，远的先画
+        const centerList = nebula.centers
+          .map((c, ci) => ({ ci, s: projectPoint(c, rot.y, rot.x) }))
+          .sort((a, b) => b.s.depth - a.s.depth);
+        centerList.forEach(({ ci, s }) => {
+          const cluster = nebula.clusters[ci];
+          const color = hueOf(ci);
+          const near = Math.max(0.35, Math.min(1, s.k));
+          const size = (26 + cluster.members.length * 3.4) * s.k;
+          children.push(h('circle', {
+            key: 'halo-' + ci,
+            cx: s.x,
+            cy: s.y,
+            r: size,
+            fill: color,
+            opacity: 0.06 + 0.07 * near,
+            filter: 'url(#skmGlow)',
+          }));
+          children.push(h('circle', {
+            key: 'halo-ring-' + ci,
+            cx: s.x,
+            cy: s.y,
+            r: size * 1.16,
+            fill: 'none',
+            stroke: color,
+            strokeWidth: 0.8,
+            opacity: 0.14,
+            strokeDasharray: '1 10',
+          }));
+          // 下钻热区：整团一块可点区域，不用精确点中某颗星。
+          // 半径取「成员到团心的最远屏幕距离 + 14」，但不超过到最近邻团心的一半，
+          // 否则两个团挨着时热区互相覆盖，点谁都会进错团。
+          let maxDist = 0;
+          cluster.members.forEach((idx) => {
+            const p = screen[idx];
+            if (!p) return;
+            maxDist = Math.max(maxDist, Math.hypot(p.x - s.x, p.y - s.y));
+          });
+          let minGap = Infinity;
+          centerList.forEach((other) => {
+            if (other.ci === ci) return;
+            minGap = Math.min(minGap, Math.hypot(other.s.x - s.x, other.s.y - s.y));
+          });
+          const hitR = Math.max(34, Math.min(maxDist + 14, Number.isFinite(minGap) ? minGap * 0.62 : maxDist + 14));
+          children.push(h('circle', {
+            key: 'bubble-' + ci,
+            className: 'skm-cluster-bubble',
+            cx: s.x,
+            cy: s.y,
+            r: hitR,
+            fill: 'transparent',
+            stroke: 'transparent',
+            role: 'button',
+            tabIndex: 0,
+            'aria-label': `进入 ${cluster.label} 查看内部协作`,
+            onClick: () => {
+              if (clickGuardRef.current.moved) return;
+              setZoomId(cluster.id);
+              setHover(null);
+            },
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                setZoomId(cluster.id);
+              }
+            },
+          }));
+        });
+
+        // 光纤：同簇连到团心；跨簇引用连两颗星
+        const fiberList = [];
+        derived.nodes.forEach((skill, i) => {
+          const s = screen[i];
+          if (!s) return;
+          const ci = clusterOfNode.get(i) || 0;
+          const c = centerList.find((x) => x.ci === ci);
+          if (!c) return;
+          fiberList.push({
+            key: 'spoke-' + i,
+            a: { x: c.s.x, y: c.s.y },
+            b: s,
+            color: hueOf(ci),
+            depth: Math.min(s.depth, c.s.depth),
+            kind: 'spoke',
+            k: s.k,
+          });
+        });
+        derived.edges.forEach((edge, ei) => {
+          const a = screen[edge.from]; const b = screen[edge.to];
+          if (!a || !b) return;
+          fiberList.push({
+            key: 'edge-' + ei,
+            a,
+            b,
+            color: edge.kind === 'ref' ? '#a78bfa' : edge.kind === 'group' ? '#3fe3ff' : '#5affc0',
+            depth: Math.max(a.depth, b.depth),
+            kind: edge.kind,
+            k: (a.k + b.k) / 2,
+          });
+        });
+        fiberList.sort((x, y) => y.depth - x.depth).forEach((f) => {
+          const near = Math.max(0.2, Math.min(1, f.k));
+          const isRef = f.kind === 'ref';
+          const isEdge = f.kind !== 'spoke';
+          children.push(...fiber(f.key, f.a, f.b, f.color, {
+            bend: isRef ? 30 : isEdge ? 8 : 16,
+            w: isRef ? 1.3 : 0.9,
+            baseOpacity: (isRef ? 0.2 : 0.1) * near + 0.02,
+            flowOpacity: (isRef ? 0.7 : 0.34) * near,
+            dim: false,
+          }));
+        });
+
+        // 星：按深度从远到近绘制，近的盖住远的
+        const order = derived.nodes
+          .map((_, i) => i)
+          .filter((i) => screen[i])
+          .sort((a, b) => depthOf(b) - depthOf(a));
+        // 总览负责看「星系结构」，下钻才负责读「成员名称」。标签怎么排见 placeOverviewLabels。
+        const nearOf = (i) => Math.max(0.12, Math.min(1, (screen[i].k - 0.72) / 0.56));
+        const labelWidth = (name) => textWidth(shortName(name), LABEL_FONT);
+        const { labelAt, titleAt: clusterTitleAt } = placeOverviewLabels({
+          screen,
+          order,
+          clusters: nebula.clusters,
+          centers: centerList.map(({ ci, s }) => ({ ci, s })),
+          clusterOfNode,
+          W: nebula.W,
+          H: nebula.H,
+          nearOf,
+          widthOf: labelWidth,
+          pinned,
+          hover,
+          inset: { top: CRUMB_INSET },
+        });
+        order.forEach((i) => {
+          const skill = derived.nodes[i];
+          const s = screen[i];
+          const ci = clusterOfNode.get(i) || 0;
+          const color = hueOf(ci);
+          const near = Math.max(0.12, Math.min(1, (s.k - 0.72) / 0.56));
+          const isPinned = pinned === i;
+          const isHit = hover === i || isPinned;
+          const dim = hover !== null && hover !== i && !neighbors.has(i);
+          const r = (2.6 + 4.6 * near) * (isHit ? 1.45 : 1);
+          const blur = near < 0.34 ? 'url(#skmBlurFar)' : near < 0.62 ? 'url(#skmBlurMid)' : null;
+          children.push(h('g', {
+            key: 'star-' + i,
+            className: 'skm-node' + (dim ? ' is-dim' : ''),
+            // 记下所属簇：既方便排查分簇结果，也让外部工具能读到星与簇的对应关系。
+            'data-cluster': (nebula.clusters[ci] || {}).label || '',
+            onClick: () => {
+              if (clickGuardRef.current.moved) return;
+              onOpen(skill);
+            },
+            onMouseEnter: () => setHover(i),
+            onMouseLeave: () => setHover(null),
+            role: 'button',
+            tabIndex: 0,
+            'aria-label': `查看 ${skill.name} 详情`,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(skill); }
+            },
+          },
+            h('title', null, `${skill.name}\n${skill.description || ''}`),
+            h('circle', {
+              className: 'skm-node-halo' + (isHit ? '' : ' skm-node-pulse'),
+              cx: s.x, cy: s.y, r: r * 3.1, fill: color,
+              opacity: near * (isHit ? 0.32 : 0.16),
+              filter: 'url(#skmGlow)',
+              style: { animationDelay: `${(i % 7) * 0.5}s` },
+            }),
+            h('circle', { cx: s.x, cy: s.y, r, fill: color, stroke: 'rgba(255,255,255,.75)', strokeWidth: near > 0.5 ? 0.7 : 0.4, opacity: 0.35 + 0.65 * near, filter: blur }),
+            isHit ? h('circle', {
+              className: 'skm-focus-ring',
+              cx: s.x, cy: s.y, r: r + 9,
+              fill: 'none', stroke: '#ffffff', strokeWidth: 1,
+              strokeDasharray: '3 5', opacity: 0.85,
+            }) : null,
+            labelAt.has(i) ? h('text', {
+              className: 'skm-node-label',
+              // 位置由上面的避让算法统一算好，这里只取结果。
+              x: labelAt.get(i).x,
+              y: labelAt.get(i).y,
+              textAnchor: labelAt.get(i).anchor,
+              // 能排上位置的标签都留得住字，只按景深轻微收一点；悬停/固定的星始终全亮。
+              style: { opacity: isHit ? 1 : Math.min(1, 0.62 + near * 0.38) },
+            }, shortName(skill.name)) : null));
+        });
+
+        // 簇名：位置在上面和成员标签一起排过，这里只取结果。
+        centerList.forEach(({ ci, s }) => {
+          const cluster = nebula.clusters[ci];
+          const near = Math.max(0.3, Math.min(1, s.k));
+          const at = clusterTitleAt.get(ci);
+          children.push(h('text', {
+            key: 'cname-' + ci,
+            className: 'skm-cluster-name',
+            x: at ? at.x : s.x,
+            y: at ? at.y : s.y - 40,
+            textAnchor: 'middle',
+            style: { fill: hueOf(ci), opacity: 0.42 + 0.45 * near },
+            }, `${shortName(cluster.label, 28)} · ${cluster.members.length}`));
+        });
+      }
+
+      return h('div', { className: 'skm-mapwrap' },
+        zoomed
+          ? h('div', { className: 'skm-map-crumb' },
+              h(Btn, { size: 'sm', variant: 'quiet', onClick: () => { setZoomId(null); setHover(null); } }, '← 全景'),
+              h('span', null, `${zoomed.cluster.label} · ${zoomed.nodes.length} 个技能`))
+          : h('div', { className: 'skm-map-crumb' },
+               // 用实际画出来的团数：单成员簇在总览里并成「独立技能」，按 derived 数会多报。
+               h('span', null, `${nebula.clusters.length} 个协作簇 · ${derived.nodes.length} 个技能`),
+               h('span', { className: 'skm-map-hint' }, '拖拽旋转 · 点击簇下钻'),
+               h(Btn, { size: 'sm', variant: 'quiet', onClick: () => setSpinPaused((v) => !v), 'aria-label': spinPaused ? '继续星图自转' : '暂停星图自转' }, spinPaused ? '继续' : '暂停'),
+               h(Btn, { size: 'sm', variant: 'quiet', onClick: () => { const next = { x: -0.14, y: 0.34 }; rotRef.current = next; spinRef.current = { vx: 0, vy: 0.0018 }; setRot(next); }, 'aria-label': '重置星图视角' }, '重置')),
+        h('svg', {
+          className: 'skm-map' + (dragging ? ' is-dragging' : ''),
+          viewBox: zoomed
+            ? `0 0 ${focusLayout.W} ${focusLayout.height}`
+            : `0 0 ${nebula.W} ${nebula.H}`,
+          role: 'img',
+          'aria-label': '技能协作星图',
+          onPointerDown: zoomed ? undefined : (event) => {
+            if (event.button !== 0) return;
+            dragRef.current = { x: event.clientX, y: event.clientY, rot: { ...rotRef.current } };
+            clickGuardRef.current = { moved: false, at: Date.now() };
+            setDragging(true);
+            if (event.currentTarget.setPointerCapture) event.currentTarget.setPointerCapture(event.pointerId);
+          },
+          onPointerMove: zoomed ? undefined : (event) => {
+            const drag = dragRef.current;
+            if (!drag) return;
+            const dx = (event.clientX - drag.x) / 260;
+            const dy = (event.clientY - drag.y) / 420;
+            if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 4) clickGuardRef.current.moved = true;
+            const next = { x: Math.max(-0.72, Math.min(0.72, drag.rot.x - dy)), y: drag.rot.y + dx };
+            const prev = rotRef.current;
+            spinRef.current = { vx: (next.x - prev.x) * 0.5, vy: (next.y - prev.y) * 0.5 };
+            rotRef.current = next;
+            setRot(next);
+          },
+          onPointerUp: zoomed ? undefined : () => {
+            dragRef.current = null;
+            setDragging(false);
+          },
+          onPointerLeave: zoomed ? undefined : () => {
+            if (!dragRef.current) return;
+            dragRef.current = null;
+            setDragging(false);
+          },
+        }, children),
+        h('div', { className: 'skm-map-legend' },
+          h('span', null, h('span', { className: 'skm-legend-dot', style: { background: '#3fe3ff' } }), '启用'),
+          h('span', null, h('span', { className: 'skm-legend-dot', style: { background: '#5d7186' } }), '停用 / 缺失'),
+          h('span', null, h('span', { className: 'skm-legend-dot', style: { background: '#ffc14d' } }), '待处理'),
+          h('span', null, h('span', { className: 'skm-legend-line', style: { borderColor: '#a78bfa' } }), '互相引用'),
+          h('span', null, h('span', { className: 'skm-legend-line', style: { borderColor: '#3fe3ff' } }), '同分组'),
+          h('span', null, h('span', { className: 'skm-legend-line', style: { borderColor: '#5affc0' } }), '同工程'),
+          h('span', { className: 'skm-map-hint' }, '光纤流向 = 依赖方向')));
+    }
+
+    function CardGrid(props) {
+      const { skills, groupOf, groupName, statusOf, sourceOf, onOpen } = props;
+      return h('div', { className: 'skm-cards' },
+        (skills || []).filter(Boolean).map((skill) => {
+          const status = statusOf ? statusOf(skill) : null;
+          const gid = groupOf ? groupOf(skill) : null;
+          const src = sourceOf ? sourceOf(skill) : null;
+          const tone = nodeToneOf(skill, status);
+          const tags = [];
+          if (gid && gid !== UNGROUPED) tags.push({ text: groupName ? groupName(gid) : gid, cls: '' });
+          if (src && status && SOURCE_STATUS[status.status]) tags.push({ text: SOURCE_STATUS[status.status].label, cls: SOURCE_STATUS[status.status].tone === 'ok' ? '' : 'warn' });
+          if (skill.shadowed) tags.push({ text: '被遮蔽', cls: 'warn' });
+          if (skill.diagnostics && skill.diagnostics.length) tags.push({ text: `${skill.diagnostics.length} 项提示`, cls: 'warn' });
+          return h('article', {
+            key: rowKey(skill),
+            className: 'skm-card',
+            onClick: () => onOpen(skill),
+            role: 'button',
+            tabIndex: 0,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(skill); }
+            },
+          },
+            h('div', { className: 'skm-card-top' },
+              h('span', { className: 'skm-card-dot' + (tone === 'ok' ? '' : ' ' + tone) }),
+              h('span', { className: 'skm-card-name', title: skill.name }, skill.name)),
+            h('p', { className: 'skm-card-desc', title: skill.description || '' }, skill.description || '（无描述）'),
+            h('div', { className: 'skm-card-foot' },
+              tags.map((t, i) => h('span', { key: i, className: 'skm-card-tag' + (t.cls ? ' ' + t.cls : '') }, t.text)),
+              h('span', { className: 'skm-card-tag' }, skill.policyId === 'disabled' ? '已停用' : '启用中')));
+        }));
+    }
+
+    function DetailDrawer(props) {
+      const { skill, onClose, statusOf, sourceOf, busy, onChangePolicy, ...rest } = props;
+      const status = statusOf ? statusOf(skill) : null;
+      const src = sourceOf ? sourceOf(skill) : null;
+      const conf = status && SOURCE_STATUS[status.status] ? SOURCE_STATUS[status.status] : null;
+      useEffect(() => {
+        const onKey = (event) => { if (event.key === 'Escape') onClose(); };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [onClose]);
+      return h('div', { className: 'skm-drawer-veil', onClick: onClose },
+        h('aside', { className: 'skm-drawer', role: 'dialog', 'aria-label': `${skill.name} 详情`, onClick: (event) => event.stopPropagation() },
+          h('div', { className: 'skm-drawer-head' },
+            h('div', null,
+              h('div', { className: 'skm-drawer-title' }, skill.name),
+              h('p', { className: 'skm-drawer-desc' }, skill.description || '（无描述）')),
+            h(Btn, { className: 'icon-only', onClick: onClose, 'aria-label': '关闭详情' }, h(IconClose, { size: 12 }))),
+          h('div', { className: 'skm-drawer-actions' },
+            h(PolicyChip, {
+              value: skill.policyId,
+              label: skill.name,
+              disabled: busy === rowKey(skill),
+              onChange: onChangePolicy,
+            }),
+            src ? h('span', { className: `skm-badge ${conf ? conf.tone : 'muted'}` }, conf ? conf.label : '已绑定工程') : null),
+          h(RowDetail, { skill, busy, ...rest })));
     }
 
     function ImportDialog(props) {
@@ -1105,6 +2626,277 @@ window.__ModuleLoader__.load({
             plan ? h(Btn, { variant: 'primary', disabled: !!busy, onClick: onApply }, busy === 'import-apply' ? '导入中…' : '确认导入') : null)));
     }
 
+    /**
+     * 工程来源面板：扫描工程 → 绑定 → 看差异 → 同步。
+     *
+     * 为什么做成一个对话框而不是详情页里的几个按钮：
+     * 「工程发布了新版本」是**跨技能**的事——一次要处理的往往是"哪几个技能要跟着动"。
+     * 塞进每一行详情，用户得逐个点开才知道这次要动什么。
+     */
+    function SourcePanel(props) {
+      const {
+        open, onClose, items = [], counts = null, sourceBusy = false,
+        onCheck, onPlan, onUpdate, onUnbind, onBind, onFollow, onUnfollow, onInstall, onInstallAll,
+        discoverLoading = false, discoverImporting = false, projectRoot = '', discoverResult = null, discoverError = null,
+        discoverMode = 'auto', onDiscoverMode, onProjectRoot, onDiscover, discoverOpen = false, onToggleDiscover,
+        plan = null, planBusy = false,
+      } = props;
+      // 行内「更多」：把低频/危险动作（跟随、解除）收起来，默认只露两个按钮
+      const [menuId, setMenuId] = useState(null);
+      if (!open) return null;
+
+      const statusChip = (item) => {
+        const tone = SOURCE_STATUS[item.status] || SOURCE_STATUS.error;
+        return h('span', { className: `skm-badge ${tone.tone}`, title: item.hint || tone.hint }, tone.label);
+      };
+
+      const summaryChips = counts
+        ? [
+            ['upstreamChanged', '有更新', 'warn'],
+            ['conflict', '需确认', 'warn'],
+            ['localChanged', '本地改过', 'muted'],
+            ['missingUpstream', '工程里没了', 'muted'],
+            ['missingInstalled', '本地缺失', 'err'],
+            ['linkBroken', '跟随已断开', 'warn'],
+            ['error', '检查失败', 'err'],
+            ['synced', '已同步', 'ok'],
+          ]
+            .filter(([key]) => counts[key] > 0)
+            .map(([key, label, tone]) => h('span', { key, className: `skm-badge ${tone}` }, `${label} ${counts[key]}`))
+        : null;
+
+      const renderPlan = (item) => {
+        const data = plan && plan.id === item.id ? plan.data : null;
+        if (planBusy && plan && plan.id === item.id) {
+          return h('div', { style: { marginTop: 6, color: 'var(--skm-label-3)' } }, '正在读取差异…');
+        }
+        if (!data) return null;
+        const p = data.plan || { files: [], summary: {} };
+        const shown = p.files.slice(0, 30);
+        return h('div', { className: 'skm-planbox' },
+          h('div', { className: 'skm-plan-summary' },
+            h('span', { className: 'skm-badge ok' }, `新增 ${p.summary.added ?? 0}`),
+            h('span', { className: 'skm-badge warn' }, `修改 ${p.summary.changed ?? 0}`),
+            h('span', { className: 'skm-badge muted' }, `删除 ${p.summary.removed ?? 0}`),
+            data.git && data.git.shortCommit
+              ? h('span', { className: 'skm-badge muted' }, `工程 ${data.git.shortCommit}`)
+              : null),
+          p.files.length
+            ? h('table', { className: 'skm-plan' },
+                h('thead', null, h('tr', null, h('th', null, '文件'), h('th', null, '动作'), h('th', null, '大小'))),
+                h('tbody', null, shown.map((file, index) => h('tr', { key: index },
+                  h('td', { className: 'mono' }, file.path),
+                  h('td', null, file.status === 'added' ? '新增' : file.status === 'removed' ? '删除（本地有、工程没有）' : '修改'),
+                  h('td', null, file.bytes === undefined ? '—' : fmtBytes(file.bytes))))))
+            : h('p', { style: { margin: '4px 0', color: 'var(--skm-label-3)' } }, '两侧内容没有差异。'),
+          p.files.length > shown.length
+            ? h('p', { style: { margin: '4px 0', color: 'var(--skm-label-3)' } }, `还有 ${p.files.length - shown.length} 个文件未列出。`)
+            : null,
+          h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+            h(Btn, {
+              size: 'sm',
+              variant: 'primary',
+              disabled: sourceBusy,
+              onClick: () => onUpdate(item),
+            }, '确认同步'),
+            h('span', { style: { alignSelf: 'center', color: 'var(--skm-label-3)', fontSize: 11 } },
+              '同步前会自动把本地现状存进版本历史，可回滚。')));
+      };
+
+      const renderBinding = (item) => {
+        const upstream = item.upstream || {};
+        const mode = BINDING_MODE_MAP[upstream.mode] || BINDING_MODE_MAP.sync;
+        const watching = upstream.mode === 'watch';
+        const menuOpen = menuId === item.id;
+        return h('div', { key: item.id, style: { padding: '8px 0', borderTop: '.5px solid var(--skm-border-1)' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: 12 } }, item.name),
+            statusChip(item),
+            h('span', { className: 'skm-badge muted', title: mode.hint }, mode.label),
+            h('span', {
+              style: { flex: 1, minWidth: 140, fontFamily: 'var(--skm-mono)', fontSize: 11, color: 'var(--skm-label-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: `${upstream.projectRoot || ''} / ${upstream.relPath || ''}`,
+            }, `${upstream.label || '工程'} · ${upstream.relPath || ''}${item.git && item.git.shortCommit ? ` @${item.git.shortCommit}` : ''}`),
+            h(Btn, { size: 'sm', variant: 'outline', disabled: sourceBusy || planBusy, onClick: () => onPlan(item) }, '差异'),
+            watching
+              ? h(Btn, { size: 'sm', disabled: sourceBusy, onClick: () => onUnfollow(item) }, '取消跟随')
+              : h(Btn, {
+                  size: 'sm',
+                  variant: 'primary',
+                  disabled: sourceBusy || !item.canSync,
+                  title: item.canSync ? '以工程侧为准覆盖本地（同步前自动备份）' : (item.hint || '当前没有可同步的更新'),
+                  onClick: () => onUpdate(item),
+                }, item.canSync ? '同步' : '已是最新'),
+            h(Btn, {
+              size: 'sm',
+              variant: 'outline',
+              disabled: sourceBusy,
+              title: '更多操作：跟随 / 解除',
+              'aria-expanded': menuOpen,
+              onClick: () => setMenuId(menuOpen ? null : item.id),
+            }, '⋯')),
+          menuOpen
+            ? h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } },
+                watching
+                  ? h(Btn, { size: 'sm', variant: 'outline', disabled: sourceBusy, onClick: () => { setMenuId(null); onUnfollow(item); } }, '取消跟随')
+                  : h(Btn, { size: 'sm', variant: 'outline', disabled: sourceBusy, onClick: () => { setMenuId(null); onFollow(item); } }, '实时跟随'),
+                h(Btn, { size: 'sm', variant: 'outline', disabled: sourceBusy, onClick: () => { setMenuId(null); onUnbind(item); } }, '解除绑定'),
+                h('span', { style: { alignSelf: 'center', fontSize: 11, color: 'var(--skm-label-3)' } },
+                  '实时跟随 = 本地目录指向工程，不需要再同步；解除只删绑定记录。'))
+            : null,
+          item.status === 'local-changed' || item.status === 'conflict'
+            ? h('p', { style: { margin: '4px 0 0', fontSize: 11, color: 'var(--skm-warn)' } },
+                item.status === 'conflict'
+                  ? '两边都改过：先点「差异」确认工程侧的改动是你想要的。'
+                  : '本地改过，工程侧没有新内容：同步会把本地改动覆盖掉。')
+            : null,
+          item.status === 'link-broken'
+            ? h('p', { style: { margin: '4px 0 0', fontSize: 11, color: 'var(--skm-warn)' } },
+                '跟随链接失效了（工程目录改名或移动了）。可以先「取消跟随」保住副本，再重新绑定。')
+            : null,
+          renderPlan(item));
+      };
+
+      const renderDiscover = () => {
+        const result = discoverResult;
+        const installsOf = (candidate) => candidate.installs || [];
+        const uninstalled = result && Array.isArray(result.skills)
+          ? result.skills.filter((candidate) => installsOf(candidate).length === 0)
+          : [];
+
+        /* 候选技能一行：名字 + 版本 + 路径 + 动作 */
+        const candidateRow = (candidate) => {
+          const installs = installsOf(candidate);
+          const actions = installs.length === 0
+            ? h(Btn, {
+                size: 'sm',
+                variant: 'primary',
+                disabled: sourceBusy || discoverImporting,
+                title: '把这个技能从工程复制到用户级技能库 ~/.dsh/skills，再按上方方式绑定',
+                onClick: () => onInstall(candidate, result),
+              }, '拉取到 ~/.dsh/skills')
+            : installs.map((install) => {
+                if (install.kind === 'flat') {
+                  return h('span', { key: `${install.sourceKey}::${install.kind}`, className: 'skm-badge muted', title: '工程侧是目录形态，平铺 .md 无法绑定' }, '平铺 .md 不支持绑定');
+                }
+                if (install.bound) {
+                  return h('span', { key: `${install.sourceKey}::${install.kind}`, className: 'skm-badge ok' }, '已绑定');
+                }
+                const outsideRoot = install.inSkillsRoot === false;
+                return h(Btn, {
+                  key: `${install.sourceKey}::${install.kind}`,
+                  size: 'sm',
+                  variant: 'outline',
+                  disabled: sourceBusy || outsideRoot,
+                  title: outsideRoot
+                    ? '这个技能不在用户级技能库 ~/.dsh/skills 下，先拉取过去再绑定'
+                    : `${install.sourceLabel}（优先级 ${install.rank}）`,
+                  onClick: () => onBind(candidate, install, result),
+                }, outsideRoot ? '非用户级' : '绑定');
+              });
+          return h('div', { key: candidate.relPath, style: { padding: '6px 0', borderTop: '.5px solid var(--skm-border-1)' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              h('strong', { style: { fontSize: 12 } }, candidate.name),
+              candidate.version ? h('span', { className: 'skm-badge muted' }, `v${candidate.version}`) : null,
+              h('span', {
+                style: { flex: 1, minWidth: 140, fontFamily: 'var(--skm-mono)', fontSize: 11, color: 'var(--skm-label-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                title: candidate.relPath,
+              }, candidate.relPath),
+              actions));
+        };
+
+        let results = null;
+        if (result) {
+          if (result.exists === false) {
+            results = h('p', { style: { margin: '4px 0', color: 'var(--skm-label-3)' } }, '这个目录不存在，检查一下路径。');
+          } else if (result.skills.length === 0) {
+            results = h('p', { style: { margin: '4px 0', color: 'var(--skm-label-3)' } },
+              '没找到技能包（含 SKILL.md 的目录）。可能还没拉取下来，或技能不在这个工程里。');
+          } else {
+            results = h('div', { className: 'skm-discover-list' },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                h('p', { style: { margin: '4px 0', flex: 1, color: 'var(--skm-label-3)' } },
+                  `发现 ${result.skills.length} 个技能包${result.git && result.git.shortCommit ? ` · ${result.git.shortCommit}` : ''}`
+                  + (uninstalled.length > 0 ? `，${uninstalled.length} 个本地还没有` : '')),
+                uninstalled.length > 0
+                  ? h(Btn, {
+                      size: 'sm',
+                      variant: 'outline',
+                      disabled: sourceBusy || discoverLoading || discoverImporting,
+                      title: '把本地还没有的技能全部复制到 ~/.dsh/skills，并按上方方式绑定',
+                      onClick: () => onInstallAll(uninstalled, result),
+                    }, discoverImporting ? '拉取中…' : `全部拉取到 ~/.dsh/skills（${uninstalled.length}）`)
+                  : null),
+              result.skills.map(candidateRow));
+          }
+        }
+
+        return h('div', { style: { marginTop: 12, borderTop: '.5px solid var(--skm-border-1)', paddingTop: 8 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h(Btn, { size: 'sm', variant: 'outline', onClick: onToggleDiscover, 'aria-expanded': Boolean(discoverOpen) },
+              discoverOpen ? '收起绑定入口' : '绑定到工程…'),
+            h('span', { style: { fontSize: 11, color: 'var(--skm-label-3)' } },
+              '把本机技能绑定到工程里的同名副本')),
+          discoverOpen
+            ? h('div', null,
+                h('p', { style: { margin: '6px 0', color: 'var(--skm-label-3)' } },
+                  '填工程根目录（含 .git 或 package.json 的那一层），扫描出里面的技能包。拉取会把技能复制到 ~/.dsh/skills；绑定只记录关系，不动任何文件。'),
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '6px 0' } },
+                  h('span', { style: { fontSize: 11, color: 'var(--skm-label-3)' } }, '绑定后：'),
+                  BINDING_MODES.map((option) => h('button', {
+                    key: option.id,
+                    type: 'button',
+                    className: `skm-btn skm-btn-sm${discoverMode === option.id ? ' skm-btn-primary' : ' skm-btn-outline'}`,
+                    title: option.hint,
+                    'aria-pressed': discoverMode === option.id,
+                    onClick: () => onDiscoverMode(option.id),
+                  }, option.label)),
+                  h('span', { style: { fontSize: 11, color: 'var(--skm-label-3)' } },
+                    (BINDING_MODE_MAP[discoverMode] || BINDING_MODE_MAP.auto).hint)),
+                h('div', { className: 'skm-drop' },
+                  h('input', {
+                    className: 'skm-select',
+                    style: { flex: 1, minWidth: 220 },
+                    placeholder: '例如 D:\\work\\emp-platform',
+                    value: projectRoot,
+                    spellCheck: false,
+                    'aria-label': '工程根目录',
+                    onChange: (event) => onProjectRoot(event.target.value),
+                    onKeyDown: (event) => { if (event.key === 'Enter') onDiscover(); },
+                  }),
+                  h(Btn, { size: 'sm', variant: 'outline', disabled: discoverLoading, onClick: onDiscover },
+                    discoverLoading ? '扫描中…' : '扫描')),
+                discoverError ? h('p', { style: { color: 'var(--skm-err)', margin: '4px 0' } }, discoverError) : null,
+                results)
+            : null);
+      };
+
+      return h('div', {
+        className: 'skm-veil',
+        role: 'presentation',
+        onMouseDown: (event) => { if (event.target === event.currentTarget) onClose(); },
+        onKeyDown: (event) => {
+          if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
+        },
+      },
+        h('div', { className: 'skm-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': '工程来源', style: { width: 'min(680px, 100%)' } },
+          h('div', { className: 'skm-dialog-head' },
+            h('h3', null, '工程来源'),
+            h(Btn, { className: 'icon-only', onClick: onClose, 'aria-label': '关闭' }, h(IconClose, { size: 12 }))),
+          h('div', { className: 'skm-dialog-body' },
+            h('p', { style: { margin: '0 0 8px', color: 'var(--skm-label-3)' } },
+              '技能都在用户级技能库 ~/.dsh/skills。绑定到工程里的技能目录后，这里会告诉你工程侧有没有新内容，并支持一键同步（同步前自动备份，可回滚）。'),
+            summaryChips && summaryChips.length ? h('div', { className: 'skm-plan-summary' }, summaryChips) : null,
+            items.length
+              ? h('div', null, items.map(renderBinding))
+              : h('p', { style: { margin: '10px 0', color: 'var(--skm-label-3)' } },
+                  '还没有绑定任何工程。展开下面的入口，填工程根目录后扫描即可。'),
+            renderDiscover()),
+          h('div', { className: 'skm-dialog-foot' },
+            h(Btn, { size: 'sm', disabled: sourceBusy, onClick: onCheck }, sourceBusy ? '检查中…' : '重新检查'),
+            h(Btn, { onClick: onClose }, '关闭'))));
+    }
+
     /* ---------------- 页面 ---------------- */
 
     function SkillManagerPage() {
@@ -1117,6 +2909,9 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('all');
       const [selected, setSelected] = useState(() => new Set());
       const [expandedKey, setExpandedKey] = useState(null);
+      // 0.9.0：默认星图；卡片是备用视图。drawerKey 控制右侧详情抽屉
+      const [view, setView] = useState('map');
+      const [drawerKey, setDrawerKey] = useState(null);
       const [detailState, setDetailState] = useState({ data: null, loading: false, error: null });
       const [selectedRev, setSelectedRev] = useState(null);
       const [note, setNote] = useState('');
@@ -1146,6 +2941,18 @@ window.__ModuleLoader__.load({
       // 拖拽投放栏当前高亮的分组（拖到哪个 chip 上）
       const [dropTargetId, setDropTargetId] = useState(null);
 
+      /* ---------------- 工程来源（0.5.0） ---------------- */
+      // 绑定列表与其检查结果；sourceReady=false 表示宿主进程里还没有这批路由
+      const [sourceData, setSourceData] = useState(null);
+      const [sourceBusy, setSourceBusy] = useState(false);
+      const [sourceReady, setSourceReady] = useState(null);
+      const [sourceOpen, setSourceOpen] = useState(false);
+      const [sourceBannerDismissed, setSourceBannerDismissed] = useState(false);
+      const [discoverState, setDiscoverState] = useState({ open: false, loading: false, projectRoot: '', mode: 'auto', result: null, error: null, importing: false });
+      // 差异预览：{ id, data }；id 用来保证"表格显示在点开的那一行下面"
+      const [planState, setPlanState] = useState(null);
+      const [planBusy, setPlanBusy] = useState(false);
+
       const run = useCallback(async (label, fn) => {
         setBusy(label);
         setError(null);
@@ -1173,6 +2980,30 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
+      /**
+       * 检查工程侧有没有新内容。
+       *
+       * 开销与绑定数成正比（每个绑定要算两份目录指纹），所以**没有绑定时要立刻返回**，
+       * 没绑定过的用户不会为这个功能付任何代价。
+       *
+       * 宿主是旧进程时这些路由不存在（404）：静默把入口关掉，
+       * 不要把一个"还没重启"变成页面上一条红色报错。
+       */
+      const refreshSources = useCallback(async () => {
+        setSourceBusy(true);
+        try {
+          const data = await postJson(R.check, {});
+          setSourceData(data);
+          setSourceReady(true);
+          return data;
+        } catch (e) {
+          if (/HTTP 40[34]/.test(String(e && e.message))) setSourceReady(false);
+          return null;
+        } finally {
+          setSourceBusy(false);
+        }
+      }, []);
+
       const refresh = useCallback(async () => {
         const data = await run('refresh', async () => {
           const body = await api(R.list);
@@ -1182,10 +3013,13 @@ window.__ModuleLoader__.load({
           if (body.layout) setLayout(body.layout);
           return body;
         });
-        if (data) refreshStatus();
+        if (data) {
+          refreshStatus();
+          refreshSources();
+        }
         setLoading(false);
         return data;
-      }, [run, refreshStatus]);
+      }, [run, refreshStatus, refreshSources]);
 
       /** 用户点「重新扫描」：连被手动忽略的提示条一起恢复，并重探一次路由 */
       const manualRefresh = useCallback(() => {
@@ -1207,6 +3041,18 @@ window.__ModuleLoader__.load({
 
       const skills = (listData && listData.skills) || [];
       const statusOf = useCallback((skill) => statusMap[rowKey(skill)] || null, [statusMap]);
+
+      /* ---------------- 工程来源派生数据 ---------------- */
+      const sourceItems = (sourceData && sourceData.items) || [];
+      const sourceCounts = (sourceData && sourceData.counts) || null;
+      const sourceAttention = sourceCounts ? Number(sourceCounts.attention || 0) : 0;
+      // 绑定的 id 就是 `sourceKey::name`，与 rowKey 同构，因此可以直接按行取
+      const sourceMap = useMemo(() => {
+        const map = {};
+        for (const item of sourceItems) map[item.id] = item;
+        return map;
+      }, [sourceItems]);
+      const sourceOf = useCallback((skill) => sourceMap[rowKey(skill)] || null, [sourceMap]);
 
       const visible = useMemo(() => {
         const needle = query.trim().toLowerCase();
@@ -1552,6 +3398,10 @@ window.__ModuleLoader__.load({
         () => skills.find((skill) => rowKey(skill) === expandedKey) || null,
         [skills, expandedKey],
       );
+      const drawerSkill = useMemo(
+        () => skills.find((skill) => rowKey(skill) === drawerKey) || null,
+        [skills, drawerKey],
+      );
 
       const loadDetail = useCallback(async (skill, keepData) => {
         setDetailState((prev) => ({ data: keepData ? prev.data : null, loading: true, error: null }));
@@ -1580,6 +3430,28 @@ window.__ModuleLoader__.load({
           return;
         }
         setExpandedKey(key);
+        setDetailState({ data: null, loading: true, error: null });
+        setCmp(null);
+        setDiff(null);
+        setAnnoOpen(false);
+        setNote('');
+        setTag('');
+        loadDetail(skill);
+      };
+
+      const closeDrawer = () => {
+        setDrawerKey(null);
+        setDetailState({ data: null, loading: false, error: null });
+        setCmp(null);
+        setDiff(null);
+        setSelectedRev(null);
+        setAnnoOpen(false);
+      };
+
+      const openDrawer = (skill) => {
+        const key = rowKey(skill);
+        if (drawerKey === key) { closeDrawer(); return; }
+        setDrawerKey(key);
         setDetailState({ data: null, loading: true, error: null });
         setCmp(null);
         setDiff(null);
@@ -1753,6 +3625,165 @@ window.__ModuleLoader__.load({
         await refresh();
       });
 
+      /* ---------------- 工程来源操作 ---------------- */
+
+      /** 扫描工程根目录，找出里面的技能包（只读，不改任何东西） */
+      const runDiscover = useCallback(async () => {
+        const root = String(discoverState.projectRoot || '').trim();
+        if (!root) {
+          setDiscoverState((prev) => ({ ...prev, open: true, error: '先填工程根目录' }));
+          return null;
+        }
+        setDiscoverState((prev) => ({ ...prev, open: true, loading: true, error: null }));
+        try {
+          const result = await postJson(R.discover, { projectRoot: root });
+          setDiscoverState((prev) => ({ ...prev, loading: false, result }));
+          return result;
+        } catch (e) {
+          setDiscoverState((prev) => ({ ...prev, loading: false, error: e && e.message ? e.message : String(e) }));
+          return null;
+        }
+      }, [discoverState.projectRoot]);
+
+      /** 绑定：只记关系，不动文件；完成后把两侧数据都刷新一遍 */
+      const bindCandidate = useCallback(async (candidate, install, result) => {
+        const label = String(result.projectRoot || '').split(/[\\/]/).filter(Boolean).pop() || '工程';
+        const body = await run('bind', async () => postJson(R.bind, {
+          sourceKey: install.sourceKey,
+          name: install.name,
+          projectRoot: result.projectRoot,
+          relPath: candidate.relPath,
+          mode: discoverState.mode || 'auto',
+          label,
+        }));
+        if (!body) return;
+        setNotice({
+          kind: 'ok',
+          text: body.binding && body.binding.status === 'upstream-changed'
+            ? `已绑定「${install.name}」：工程侧已经比本地新${body.binding.upstream && body.binding.upstream.mode === 'auto' ? '，会自动拉平' : '，点「同步」即可更新'}。`
+            : `已绑定「${install.name}」到 ${label} · ${candidate.relPath}`,
+        });
+        await refreshSources();
+        await runDiscover();
+      }, [run, refreshSources, runDiscover, discoverState.mode]);
+
+      /**
+       * 从工程直接导入：把工程里这个技能复制进本机技能库，成功后立刻绑定。
+       * 为什么要一步做完——工程里的技能本来就是要跟着工程走的，导入和绑定分开
+       * 只会逼用户先点导入、再回来找一遍它，多两次点击。
+       */
+      const installCandidate = useCallback(async (candidate, result) => {
+        const body = await run('install', async () => postJson(R.install, {
+          projectRoot: result.projectRoot,
+          relPath: candidate.relPath,
+        }));
+        if (!body) return;
+        const installed = body.installed || {};
+        setNotice({ kind: 'ok', text: `已把「${candidate.name}」导入本机技能库（${installed.fileCount || '?'} 个文件），正在绑定…` });
+        await bindCandidate({ relPath: candidate.relPath }, { sourceKey: installed.sourceKey, name: installed.name }, result);
+        await refresh();
+      }, [run, bindCandidate, refresh]);
+
+      /** 批量导入本机没有的技能：逐个复制并绑定，结束时统一刷新列表 */
+      const installAll = useCallback(async (candidates, result) => {
+        const label = String(result.projectRoot || '').split(/[\\/]/).filter(Boolean).pop() || '工程';
+        setDiscoverState((prev) => ({ ...prev, importing: true }));
+        let done = 0;
+        let failed = 0;
+        try {
+          for (const candidate of candidates) {
+            const body = await run(`install:${candidate.name}`, async () => postJson(R.install, {
+              projectRoot: result.projectRoot,
+              relPath: candidate.relPath,
+            }));
+            if (!body) {
+              failed += 1;
+              break;
+            }
+            const installed = body.installed || {};
+            const bound = await run(`bind:${candidate.name}`, async () => postJson(R.bind, {
+              sourceKey: installed.sourceKey,
+              name: installed.name,
+              projectRoot: result.projectRoot,
+              relPath: candidate.relPath,
+              mode: discoverState.mode || 'auto',
+              label,
+            }));
+            if (bound) done += 1;
+          }
+        } finally {
+          setDiscoverState((prev) => ({ ...prev, importing: false }));
+        }
+        if (done > 0) {
+          setNotice({ kind: 'ok', text: `已导入并绑定 ${done} 个技能${failed > 0 ? '（中途有一个失败，已停下）' : ''}` });
+        }
+        await refresh();
+      }, [run, refresh, discoverState.mode]);
+
+      /** 差异预览：再点一次同一行就收起（省一个"关闭"按钮） */
+      const planSource = useCallback(async (item) => {
+        if (planState && planState.id === item.id) {
+          setPlanState(null);
+          return;
+        }
+        setPlanBusy(true);
+        setPlanState({ id: item.id, data: null });
+        try {
+          const data = await postJson(R.planUpdate, { id: item.id });
+          setPlanState({ id: item.id, data });
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e));
+          setPlanState(null);
+        } finally {
+          setPlanBusy(false);
+        }
+      }, [planState]);
+
+      const syncSource = useCallback(async (item) => {
+        const body = await run('sync', async () => postJson(R.update, { id: item.id }));
+        if (!body) return;
+        setPlanState(null);
+        setNotice({
+          kind: 'ok',
+          text: body.written
+            ? `已把「${item.name}」同步到工程侧的最新内容；同步前的本地版本已存进版本历史，可回滚。`
+            : `「${item.name}」两侧内容本来就一致，只更新了同步基线。`,
+        });
+        await refresh();
+      }, [run, refresh]);
+
+      const unbindSource = useCallback(async (item) => {
+        const body = await run('unbind', async () => postJson(R.unbind, { id: item.id }));
+        if (!body) return;
+        setNotice({ kind: 'ok', text: `已解除「${item.name}」的工程绑定；本地技能和版本历史都还在。` });
+        await refreshSources();
+      }, [run, refreshSources]);
+
+      /** 实时跟随：本地目录换成指向工程的链接，之后工程一改本地就是新的 */
+      const followSource = useCallback(async (item) => {
+        const body = await run('follow', async () => postJson(R.follow, { id: item.id }));
+        if (!body) return;
+        setPlanState(null);
+        setNotice({
+          kind: 'ok',
+          text: body.binding && body.binding.link && body.binding.link.isLink
+            ? `「${item.name}」现在实时跟随工程：工程改了它就知道。切换前的本地版本已存进版本历史。`
+            : `「${item.name}」已切换为实时跟随。`,
+        });
+        await refresh();
+      }, [run, refresh]);
+
+      /** 取消跟随：把工程当前内容复制成本地副本，之后不再自动跟随 */
+      const unfollowSource = useCallback(async (item) => {
+        const body = await run('unfollow', async () => postJson(R.unfollow, { id: item.id }));
+        if (!body) return;
+        setNotice({
+          kind: 'ok',
+          text: `「${item.name}」已退出实时跟随，本地现在是工程当前内容的副本；之后不再自动跟随。`,
+        });
+        await refresh();
+      }, [run, refresh]);
+
       const missingBaseline = skills.filter((skill) => skill.revisionCount === 0).length;
       const dirtyCount = skills.filter((skill) => {
         const status = statusOf(skill);
@@ -1765,6 +3796,12 @@ window.__ModuleLoader__.load({
        * 一行技能。分组视图和扁平视图共用同一份，避免两处 props 漂移 ——
        * 之前扁平/分组各写一遍时，加一个字段就得改两处，漏掉就会出现"展开详情少一半数据"。
        */
+      const groupOfSkill = useCallback((skill) => groupOfKey(rowKey(skill)), [groupOfKey]);
+      const groupLabel = useMemo(() => {
+        const names = new Map((layout.groups || []).map((g) => [g.id, g.name]));
+        return (gid) => names.get(gid) || gid;
+      }, [layout.groups]);
+
       const renderRow = (skill, groupId) => {
         const key = rowKey(skill);
         const isOpen = expandedKey === key;
@@ -1774,6 +3811,14 @@ window.__ModuleLoader__.load({
           groupId,
           open: isOpen,
           status: statusOf(skill),
+          // 工程来源：只对已绑定到工程的技能有值；未绑定是 null，界面保持原样
+          source: sourceOf(skill),
+          onSourcePlan: () => planSource(sourceOf(skill)),
+          onSourceSync: () => syncSource(sourceOf(skill)),
+          onSourceFollow: () => followSource(sourceOf(skill)),
+          onSourceUnfollow: () => unfollowSource(sourceOf(skill)),
+          onSourceUnbind: () => unbindSource(sourceOf(skill)),
+          onSourceBind: () => setSourceOpen(true),
           busy,
           checked: selected.has(key),
           onToggle: toggle,
@@ -1812,6 +3857,7 @@ window.__ModuleLoader__.load({
       };
 
       return h('div', { className: 'skm-root' },
+        h('div', { className: 'skm-page' },
         /* 页头 */
         h('header', { className: 'skm-head' },
           h('div', null,
@@ -1821,6 +3867,19 @@ window.__ModuleLoader__.load({
                 ? `${skills.length} 个技能${dirtyCount ? ` · ${dirtyCount} 个有未捕获改动` : ''}${statusLoading ? ' · 巡检中…' : ''} · 扫描于 ${fmtTime(listData.scannedAt)}`
                 : loading ? '加载中…' : '扫描失败，点右侧按钮重试')),
           h('div', { className: 'skm-head-actions' },
+            // 旧宿主进程里没有这批路由（sourceReady === false）就不显示入口，
+            // 而不是让用户点开一个必然 404 的面板。
+            sourceReady === false
+              ? null
+              : h(Btn, {
+                  variant: 'outline',
+                  onClick: () => setSourceOpen(true),
+                  disabled: !!busy,
+                  title: '技能与工程目录的绑定；工程更新后在这里同步',
+                }, h(IconLink, { size: 13 }), '工程来源',
+                sourceAttention
+                  ? h('span', { className: 'skm-badge warn', style: { marginLeft: 2 } }, sourceAttention)
+                  : null),
             h(Btn, { variant: 'outline', onClick: () => setImportOpen(true), disabled: !!busy },
               h(IconImport, { size: 13 }), '导入'),
             h(Btn, {
@@ -1852,6 +3911,21 @@ window.__ModuleLoader__.load({
             onChange: (e) => setFilter(e.target.value),
             'aria-label': '筛选',
           }, FILTERS.map((item) => h('option', { key: item.id, value: item.id }, item.label))),
+          h('div', { className: 'skm-viewswitch', role: 'group', 'aria-label': '切换视图' },
+            h(Btn, {
+              size: 'sm',
+              variant: view === 'map' ? 'primary' : 'quiet',
+              onClick: () => setView('map'),
+              'aria-pressed': view === 'map',
+              title: '协作星图：按分组、命名族与互相引用自动成簇',
+            }, '星图'),
+            h(Btn, {
+              size: 'sm',
+              variant: view === 'cards' ? 'primary' : 'quiet',
+              onClick: () => setView('cards'),
+              'aria-pressed': view === 'cards',
+              title: '卡片流：逐个技能查看',
+            }, '卡片')),
           h('span', { className: 'skm-spacer' }),
           h('div', { className: 'skm-selbar' },
             selected.size
@@ -2072,6 +4146,17 @@ window.__ModuleLoader__.load({
               h(Btn, { className: 'icon-only', onClick: () => setBannerDismissed(true), 'aria-label': '忽略' }, h(IconClose, { size: 11 })))
           : null,
 
+        /* 工程侧有更新：就地提示 + 直达面板。这是这个功能存在的理由，必须显眼 */
+        sourceAttention > 0 && !sourceBannerDismissed && sourceReady !== false
+          ? h('div', { className: 'skm-banner' },
+              h(IconLink, { size: 14 }),
+              h('span', { className: 'skm-banner-text' },
+                h('strong', null, `${sourceAttention} 个技能可以从工程同步新版本`),
+                ' 技能复制进 ~/.dsh/skills 后不会自己跟着工程更新。'),
+              h(Btn, { variant: 'outline', disabled: !!busy, onClick: () => setSourceOpen(true) }, '查看'),
+              h(Btn, { className: 'icon-only', onClick: () => setSourceBannerDismissed(true), 'aria-label': '忽略' }, h(IconClose, { size: 11 })))
+          : null,
+
         /* 列表 */
         loading
           ? h('div', { style: { marginTop: 14 } }, h(DemoSkeleton))
@@ -2081,7 +4166,7 @@ window.__ModuleLoader__.load({
                 h('p', null, skills.length === 0
                   ? '技能放在 ~/.dsh/skills、profile 的 skills 目录或工作区的 .dsh/skills 下（每个技能是一个含 SKILL.md 的目录，或单个 .md）。'
                   : '换个关键词，或把筛选切回「全部」。'))
-            : grouped
+            : organize && grouped
               ? h('div', { className: 'skm-groups' },
                   grouped.map((group) => h(GroupSection, {
                     key: group.id,
@@ -2102,10 +4187,97 @@ window.__ModuleLoader__.load({
                   },
                     h('ul', { className: 'skm-list' },
                       group.skills.map((skill) => renderRow(skill, group.id))))))
-              : h('ul', { className: 'skm-list' },
-                  orderedVisible.filter(Boolean).map((skill) => renderRow(skill, null))),
+              : view === 'cards'
+                ? h(CardGrid, {
+                    skills: orderedVisible.filter(Boolean),
+                    groupOf: groupOfSkill,
+                    groupName: groupLabel,
+                    statusOf,
+                    sourceOf,
+                    onOpen: openDrawer,
+                  })
+                : h(StarMap, {
+                    skills: orderedVisible.filter(Boolean),
+                    groupOf: groupOfSkill,
+                    groupName: groupLabel,
+                    statusOf,
+                    sourceOf,
+                    onOpen: openDrawer,
+                    query,
+                  }),
 
         h(Diagnostics, { listData }),
+
+        drawerSkill
+          ? h(DetailDrawer, {
+              skill: drawerSkill,
+              onClose: closeDrawer,
+              statusOf,
+              sourceOf,
+              busy,
+              onChangePolicy: (next) => changePolicy(drawerSkill, next),
+              detailState,
+              revisionsFromDetail: detailState.data && detailState.data.revisions,
+              current: detailState.data && detailState.data.current,
+              selectedRev,
+              onSelectRev: (id) => { setSelectedRev(id); setCmp(null); setDiff(null); },
+              onExportRev: exportRevision,
+              onRestore: restore,
+              onCompare: compare,
+              onFile: openFile,
+              diff,
+              cmp,
+              annoOpen,
+              onAnnoToggle: () => setAnnoOpen((v) => !v),
+              onAnnotate: annotate,
+              onCapture: capture,
+              note,
+              tag,
+              onNote: setNote,
+              onTag: setTag,
+              onRefreshDetail: () => loadDetail(drawerSkill, true),
+              groups: layout.groups || [],
+              groupOf: (s) => groupOfKey(rowKey(s)),
+              onAssignGroup: (s, gid) => assignToGroup([rowKey(s)], gid),
+              source: sourceOf(drawerSkill),
+              onSourcePlan: () => planSource(sourceOf(drawerSkill)),
+              onSourceSync: () => syncSource(sourceOf(drawerSkill)),
+              onSourceFollow: () => followSource(sourceOf(drawerSkill)),
+              onSourceUnfollow: () => unfollowSource(sourceOf(drawerSkill)),
+              onSourceUnbind: () => unbindSource(sourceOf(drawerSkill)),
+              onSourceBind: () => setSourceOpen(true),
+            })
+          : null,
+
+        h(SourcePanel, {
+          open: sourceOpen,
+          onClose: () => setSourceOpen(false),
+          items: sourceItems,
+          counts: sourceCounts,
+          sourceBusy,
+          onCheck: () => refreshSources(),
+          onPlan: planSource,
+          onUpdate: syncSource,
+          onUnbind: unbindSource,
+          onBind: bindCandidate,
+          onFollow: followSource,
+          onUnfollow: unfollowSource,
+          discoverLoading: discoverState.loading,
+          projectRoot: discoverState.projectRoot,
+          discoverMode: discoverState.mode,
+          onDiscoverMode: (mode) => setDiscoverState((prev) => ({ ...prev, mode: mode === 'sync' || mode === 'watch' ? mode : 'auto' })),
+          discoverResult: discoverState.result,
+          discoverError: discoverState.error,
+          discoverOpen: discoverState.open,
+          onToggleDiscover: () => setDiscoverState((prev) => ({ ...prev, open: !prev.open })),
+          onProjectRoot: (value) => setDiscoverState((prev) => ({ ...prev, projectRoot: value })),
+          onDiscover: runDiscover,
+          onInstall: installCandidate,
+          onInstallAll: installAll,
+          discoverImporting: discoverState.importing,
+          plan: planState,
+          planBusy,
+        }),
 
         h(ImportDialog, {
           open: importOpen,
@@ -2118,23 +4290,41 @@ window.__ModuleLoader__.load({
           onCancelPlan: () => { setImportPlan(null); setImportFile(null); },
           busy,
           fileName: importFile && importFile.name,
-        }));
+        })));
     }
 
     /* ---------------- 装配 ---------------- */
 
+    /*
+     * 入口挂在左侧栏主导航：sidebar.panellist 一行（图标 + 名字），
+     * main keyed 面板按同一 id 显示整页。和「歸藏设计」等插件的做法一致，
+     * 不再占用设置页或插件管理页的页签。
+     */
+    const PANEL_ID = 'skill-manager';
+    // 测试钩子：Node 测试用伪造的 __ModuleLoader__ 加载本文件，再从这里取纯函数。
+    // 只有显式放了钩子的环境才会挂上；浏览器里不产生任何全局变量。
+    if (typeof window !== 'undefined' && window.__SKM_TEST_HOOK__) {
+      Object.assign(window.__SKM_TEST_HOOK__, {
+        deriveConstellations, layoutNebula, projectPoint, placeOverviewLabels, skillFamilyOf, textWidth,
+      });
+    }
     return {
       inject: ['slots'],
       apply(ctx) {
         const disposeStyle = installStyle();
-        const disposeSection = ctx.slots.inject('settings.section', () => ctx.slots.register({
-          name: 'settings.section',
-          id: 'skill-manager',
-          order: 60,
+        const disposeRow = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: PANEL_ID,
+          order: 7,
           label: () => '技能管理',
+        }, SkillIcon));
+        const disposePage = ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: PANEL_ID,
         }, SkillManagerPage));
         return () => {
-          try { disposeSection(); } catch { /* 忽略 */ }
+          try { disposeRow(); } catch { /* 忽略 */ }
+          try { disposePage(); } catch { /* 忽略 */ }
           try { disposeStyle(); } catch { /* 忽略 */ }
         };
       },

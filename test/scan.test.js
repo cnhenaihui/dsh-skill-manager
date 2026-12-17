@@ -39,6 +39,18 @@ export default function register(t) {
     assert.equal(inv.invalid.length, 0);
   });
 
+  t('清单带出正文里 $点名 的技能，没有就是空数组', async () => {
+    const rootDir = await makeTempDir('scanrefs');
+    await writeText(path.join(rootDir, 'alpha', 'SKILL.md'),
+      '---\nname: alpha\ndescription: 演示\n---\n\n先跑 $beta，再跑 $gamma。\n再次提到 $beta。\n');
+    await writeText(path.join(rootDir, 'beta', 'SKILL.md'), SKILL_OK('beta'));
+    const root = { key: 'test', rank: 400, dir: rootDir, label: 'test', skipSystem: true, managed: true };
+    const inv = await inventory({ roots: [root] });
+    assert.deepEqual(inv.skills.find((s) => s.name === 'alpha').refs, ['beta', 'gamma']);
+    // gamma 并不存在：清单不负责判断，交给星图对照
+    assert.deepEqual(inv.skills.find((s) => s.name === 'beta').refs, []);
+  });
+
   t('非法 frontmatter 被单独列出（官方会静默丢弃）', async () => {
     const rootDir = await makeTempDir('scanbad');
     await writeText(path.join(rootDir, 'good', 'SKILL.md'), SKILL_OK('good'));
@@ -89,13 +101,35 @@ export default function register(t) {
     }
   });
 
-  t('真实技能库：srs-generator 是带资源的多文件 bundle', async () => {
+  // 用户真实技能库的内容会随他更新技能而变（名字、文件数都会改），
+  // 所以这里只验证"能列出、结构对"，规模类断言放到下面的构造用例里。
+  t('真实技能库：srs-generator 可列出 bundle 文件', async () => {
     const dir = path.join(dshHome(), 'skills', 'srs-generator');
+    if (!(await pathExists(dir))) return;
     const listed = await listBundleFiles(dir);
-    assert.ok(listed.files.length > 30, `期望 > 30 个文件，实际 ${listed.files.length}`);
-    assert.ok(listed.bytes > 500_000, `期望 > 500KB，实际 ${listed.bytes}`);
-    assert.ok(listed.files.some((f) => f.rel.startsWith('references/')));
-    assert.ok(listed.files.some((f) => f.rel.startsWith('tools/')));
+    assert.ok(listed.files.length >= 1, '至少要列出 SKILL.md');
+    assert.ok(listed.files.some((f) => f.rel === 'SKILL.md'));
+    assert.equal(listed.truncated, false);
+  });
+
+  t('多文件 bundle：listBundleFiles 列出子目录、跳过忽略文件并给出字节数', async () => {
+    const dir = path.join(await makeTempDir('bundle'), 'multi');
+    await fs.mkdir(path.join(dir, 'references'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'tools'), { recursive: true });
+    await writeText(path.join(dir, 'SKILL.md'), '# multi');
+    await writeText(path.join(dir, 'references', 'a.md'), 'a'.repeat(1000));
+    await writeText(path.join(dir, 'tools', 'run.sh'), '#!/bin/sh\necho ok\n');
+    await writeText(path.join(dir, '.DS_Store'), 'junk');
+    await fs.mkdir(path.join(dir, 'node_modules'), { recursive: true });
+    await writeText(path.join(dir, 'node_modules', 'junk.js'), 'junk');
+    const listed = await listBundleFiles(dir);
+    const rels = listed.files.map((f) => f.rel);
+    assert.ok(rels.includes('SKILL.md'));
+    assert.ok(rels.includes('references/a.md'));
+    assert.ok(rels.includes('tools/run.sh'));
+    assert.ok(!rels.some((rel) => rel.startsWith('node_modules/')), '应跳过 node_modules');
+    assert.ok(!rels.includes('.DS_Store'), '应跳过 .DS_Store');
+    assert.ok(listed.bytes >= 1000);
     assert.equal(listed.truncated, false);
   });
 

@@ -1,8 +1,8 @@
 {
   "name": "@cnhenaihui/dsh-skill-manager",
-  "version": "0.4.0",
+  "version": "0.10.0",
   "type": "module",
-  "description": "DSH skill manager: register, inspect, export/import zip packages, content-addressed version history with diff and rollback, per-skill enable/disable. Zero runtime dependencies. / DSH 技能管理插件：技能注册、介绍、导出导入 zip、版本跟踪（快照/对比/回滚）、停用启用。",
+  "description": "DSH skill manager: register, inspect, export/import zip packages, content-addressed version history with diff and rollback, per-skill enable/disable, and project-source bindings so a skill installed from a project repo can be tracked and synced when that repo updates. Zero runtime dependencies. / DSH 技能管理插件：技能注册、介绍、导出导入 zip、版本跟踪（快照/对比/回滚）、停用启用，工程技能源绑定（工程更新后导入、检测并一键同步）。",
   "license": "MIT",
   "author": "cnhenaihui",
   "repository": {
