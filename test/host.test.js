@@ -51,7 +51,8 @@ export default function register(t) {
     assert.ok(body.routes.includes('/api/skill-manager.detail'));
     assert.ok(body.policies.includes('disabled'));
     // 14 条基础路由 + 0.5.0 的 7 条工程源绑定路由 + 0.6.0 的 2 条实时跟随路由 + 0.6.1 的 1 条工程导入
-    assert.equal(body.routes.length, 24);
+    // + 0.11.0 的 3 条自动捕获路由
+    assert.equal(body.routes.length, 27);
     for (const routePath of Object.values(ROUTES)) assert.ok(body.routes.includes(routePath), `ping 漏报 ${routePath}`);
   });
 
@@ -754,5 +755,52 @@ export default function register(t) {
     // 自动拉平前，本地旧内容被存进了版本历史
     const revisions = await (await handlers.revisions(get(ROUTES.revisions, '?sourceKey=user-dsh&name=alpha'))).json();
     assert.ok(revisions.entries.length >= 1);
+  });
+
+  t('autocapture：无绑定时空跑、设置即时生效、间隔有下限', async () => {
+    const { handlers, get, post } = await setupHost('host-auto');
+    const before = await (await handlers.autocapture(get(ROUTES.autocapture))).json();
+    assert.equal(before.ok, true);
+    assert.equal(before.enabled, true);
+    assert.deepEqual(before.dirs, []);
+    assert.deepEqual(before.pending, []);
+
+    const off = await (
+      await handlers.autocaptureSave(post(ROUTES.autocaptureSave, { enabled: false, intervalMs: 1000 }))
+    ).json();
+    assert.equal(off.enabled, false);
+    assert.equal(off.intervalMs, 30000, '间隔低于下限时被抬到 30 秒');
+
+    const run = await (await handlers.autocaptureRun(post(ROUTES.autocaptureRun, { reason: 'test' }))).json();
+    assert.equal(run.ok, true);
+    assert.deepEqual(run.imported, []);
+    assert.deepEqual(run.failed, []);
+
+    const again = await (await handlers.autocapture(get(ROUTES.autocapture))).json();
+    assert.equal(again.enabled, false, '设置落盘后读到的是新值');
+    assert.equal(again.log.length, 0, '没有候选时不写日志');
+  });
+
+  t('autocapture：有工程来源后自动导入新技能并绑定', async () => {
+    const { base, handlers, get, post, rootDir } = await setupHost('host-auto-run');
+    const projectRoot = path.join(base, 'proj');
+    await writeText(path.join(projectRoot, 'skills', 'alpha', 'SKILL.md'), SKILL_MD('alpha', '1.0'));
+    await writeText(path.join(projectRoot, 'skills', 'gamma', 'SKILL.md'), SKILL_MD('gamma', '新增'));
+    await handlers.bind(
+      post(ROUTES.bind, { sourceKey: 'user-dsh', name: 'alpha', projectRoot, relPath: 'skills/alpha', mode: 'auto' }),
+    );
+
+    const run = await (await handlers.autocaptureRun(post(ROUTES.autocaptureRun, {}))).json();
+    assert.deepEqual(run.imported.map((i) => i.name), ['gamma'], '只导入本地还没有的技能');
+    assert.equal(run.imported[0].bound, true);
+    assert.ok(await pathExists(path.join(rootDir, 'gamma', 'SKILL.md')));
+
+    const summary = await (await handlers.autocapture(get(ROUTES.autocapture))).json();
+    assert.equal(summary.dirs.length, 1);
+    assert.equal(summary.dirs[0].relDir, 'skills');
+    assert.ok(summary.log.some((l) => l.action === 'imported' && l.name === 'gamma'));
+
+    const second = await (await handlers.autocaptureRun(post(ROUTES.autocaptureRun, {}))).json();
+    assert.deepEqual(second.imported, [], '第二轮不重复导入');
   });
 }

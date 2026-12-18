@@ -76,7 +76,13 @@
       if (name === 'style' && typeof value === 'object') {
         Object.keys(value).forEach((k) => {
           const cssName = k.startsWith('--') ? k : k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
-          el.style.setProperty(cssName, String(value[k]));
+          // React 会给数字自动补 px（opacity/zIndex/flex 这类无单位属性除外）。
+          // 桩不补的话，gap: 8 会变成无效的 `gap: 8`，面板里的间距在桩里看着全丢 ——
+          // 之前就因此误判过"日志行粘连"。
+          const UNITLESS = new Set(['opacity', 'z-index', 'font-weight', 'line-height', 'flex', 'flex-grow', 'flex-shrink', 'order', 'zoom']);
+          const raw = value[k];
+          const usable = typeof raw === 'number' && !UNITLESS.has(cssName) ? `${raw}px` : String(raw);
+          el.style.setProperty(cssName, usable);
         });
         return;
       }

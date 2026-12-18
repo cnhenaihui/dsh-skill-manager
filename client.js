@@ -46,6 +46,10 @@ window.__ModuleLoader__.load({
       unfollow: '/api/skill-manager.unfollow',
       // 0.6.1 从工程直接导入：本地没有同名技能时，一步装进来
       install: '/api/skill-manager.install',
+      // 0.11.0 自动捕获：有过工程来源的技能自动导入 ~/.dsh/skills
+      autocapture: '/api/skill-manager.autocapture',
+      autocaptureSave: '/api/skill-manager.autocapture-save',
+      autocaptureRun: '/api/skill-manager.autocapture-run',
     };
 
     /**
@@ -729,6 +733,10 @@ window.__ModuleLoader__.load({
   .skm-map .skm-node-pulse,
   .skm-map .skm-core-aura { animation: none; }
 }
+/* 0.10.1：暂停或滚出视口时，连 CSS 的流光/呼吸也一起停，别让 GPU 空转。 */
+.skm-map.is-paused .skm-edge-flow,
+.skm-map.is-paused .skm-node-pulse,
+.skm-map.is-paused .skm-core-aura { animation-play-state: paused; }
 .skm-map .skm-core-label {
   fill: #dff1ff;
   font-size: 12.5px;
@@ -2033,28 +2041,59 @@ window.__ModuleLoader__.load({
       }, [zoomed]);
       const [tick, setTick] = useState(0);
 
-      // 自转 + 惯性：一直慢转，拖拽时接管，松手后按甩出的速度继续转并慢慢衰减。
+      const mapRef = useRef(null);
+      // 滚出视口、切到别的页签、用户点了暂停，都要真的停下：
+      // 以前是每帧算完位置再 setRot，暂停了也照样跑，白烧 CPU。
+      const [onscreen, setOnscreen] = useState(true);
+      const [spinRev, setSpinRev] = useState(0);
+      const kickSpin = () => setSpinRev((n) => n + 1);
+
       useEffect(() => {
+        const el = mapRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+        const io = new IntersectionObserver((entries) => {
+          const entry = entries[entries.length - 1];
+          if (entry) setOnscreen(entry.isIntersecting);
+        }, { threshold: 0.05 });
+        io.observe(el);
+        return () => io.disconnect();
+      }, []);
+
+      useEffect(() => {
+        const onVisible = () => kickSpin();
+        document.addEventListener('visibilitychange', onVisible);
+        return () => document.removeEventListener('visibilitychange', onVisible);
+      }, []);
+
+      // 自转 + 惯性：只在这个视图真的可见、没暂停、没在拖拽时跑。
+      useEffect(() => {
+        if (spinPaused || dragging || !onscreen) return undefined;
         let raf = 0;
+        let stopped = false;
         let last = performance.now();
         const loop = (now) => {
+          if (stopped) return;
+          if (document.hidden) { stopped = true; return; }
           const dt = Math.min(48, now - last) / 16.67;
           last = now;
           const spin = spinRef.current;
-          if (!spinPaused && !dragRef.current && Date.now() > locateUntilRef.current) {
+          if (!dragRef.current && Date.now() > locateUntilRef.current && !flyRef.current) {
             spin.vy += (0.0018 - spin.vy) * 0.012 * dt;
             spin.vx *= Math.pow(0.985, dt);
             const next = { x: rotRef.current.x + spin.vx * dt, y: rotRef.current.y + spin.vy * dt };
             const limit = 0.72;
             next.x = Math.max(-limit, Math.min(limit, next.x));
-            rotRef.current = next;
+            // 转角小到看不见就不重渲染：惯性衰减完只剩极小的位移时不再白 setState。
+            if (Math.abs(next.x - rotRef.current.x) > 0.0002 || Math.abs(next.y - rotRef.current.y) > 0.0002) {
+              rotRef.current = next;
+              setRot(next);
+            }
           }
-          setRot(rotRef.current);
           raf = requestAnimationFrame(loop);
         };
         raf = requestAnimationFrame(loop);
-        return () => cancelAnimationFrame(raf);
-      }, [spinPaused]);
+        return () => { stopped = true; cancelAnimationFrame(raf); };
+      }, [spinPaused, dragging, onscreen, spinRev]);
 
       // 搜索定位：把命中的技能转到正前方（飞过去，不是瞬移）。
       useEffect(() => {
@@ -2086,7 +2125,7 @@ window.__ModuleLoader__.load({
           spinRef.current = { vx: 0, vy: 0 };
           setRot(next);
           if (fly.t < 1) raf = requestAnimationFrame(step);
-          else flyRef.current = null;
+          else { flyRef.current = null; kickSpin(); }
         };
         raf = requestAnimationFrame(step);
         return () => cancelAnimationFrame(raf);
@@ -2429,7 +2468,7 @@ window.__ModuleLoader__.load({
         });
       }
 
-      return h('div', { className: 'skm-mapwrap' },
+      return h('div', { className: 'skm-mapwrap', ref: mapRef },
         zoomed
           ? h('div', { className: 'skm-map-crumb' },
               h(Btn, { size: 'sm', variant: 'quiet', onClick: () => { setZoomId(null); setHover(null); } }, '← 全景'),
@@ -2441,7 +2480,7 @@ window.__ModuleLoader__.load({
                h(Btn, { size: 'sm', variant: 'quiet', onClick: () => setSpinPaused((v) => !v), 'aria-label': spinPaused ? '继续星图自转' : '暂停星图自转' }, spinPaused ? '继续' : '暂停'),
                h(Btn, { size: 'sm', variant: 'quiet', onClick: () => { const next = { x: -0.14, y: 0.34 }; rotRef.current = next; spinRef.current = { vx: 0, vy: 0.0018 }; setRot(next); }, 'aria-label': '重置星图视角' }, '重置')),
         h('svg', {
-          className: 'skm-map' + (dragging ? ' is-dragging' : ''),
+          className: 'skm-map' + (dragging ? ' is-dragging' : '') + (spinPaused || !onscreen ? ' is-paused' : ''),
           viewBox: zoomed
             ? `0 0 ${focusLayout.W} ${focusLayout.height}`
             : `0 0 ${nebula.W} ${nebula.H}`,
@@ -2897,6 +2936,145 @@ window.__ModuleLoader__.load({
             h(Btn, { onClick: onClose }, '关闭'))));
     }
 
+    /* ---------------- 自动捕获（0.11.0） ---------------- */
+
+    const AUTO_ACTIONS = {
+      imported: { label: '已导入', tone: 'ok' },
+      failed: { label: '失败', tone: 'err' },
+    };
+
+    const AUTO_INTERVALS = [
+      { id: 600000, label: '10 分钟' },
+      { id: 1800000, label: '30 分钟' },
+      { id: 3600000, label: '1 小时' },
+    ];
+
+    const BINDING_MODE_LABEL = { auto: '自动同步', sync: '手动同步', watch: '实时跟随' };
+
+    /**
+     * 自动捕获面板。
+     *
+     * 开关与间隔做成"点即生效"，没有保存按钮：这是一个后台策略，用户点的就是最终状态，
+     * 多一步确认只会让人怀疑到底生效没有。危险动作（导入）仍然只由「立即扫描」显式触发一次，
+     * 之后交给宿主定时器。
+     */
+    function AutoCapturePanel(props) {
+      const { open, onClose, data = null, ready = null, busy = false, onRefresh, onToggle, onInterval, onRun } = props;
+      if (!open) return null;
+
+      const enabled = !data || data.enabled !== false;
+      const pending = data && Array.isArray(data.pending) ? data.pending : [];
+      const dirs = data && Array.isArray(data.dirs) ? data.dirs : [];
+      const log = data && Array.isArray(data.log) ? data.log.slice(0, 10) : [];
+
+      const chips = data
+        ? h('div', { className: 'skm-plan-summary' },
+            h('span', { className: `skm-badge ${enabled ? 'ok' : 'muted'}` }, enabled ? '自动捕获已开启' : '自动捕获已关闭'),
+            dirs.length ? h('span', { className: 'skm-badge muted' }, `${dirs.length} 个工程目录`) : null,
+            pending.length ? h('span', { className: 'skm-badge warn' }, `待导入 ${pending.length}`) : null,
+            data.lastRunAt ? h('span', { className: 'skm-badge muted' }, `上次扫描 ${relTime(data.lastRunAt)}`) : null)
+        : null;
+
+      const controls = data
+        ? h('div', { className: 'skm-drop', style: { flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11, color: 'var(--skm-label-3)' } }, '状态：'),
+            h('button', {
+              type: 'button',
+              className: `skm-btn skm-btn-sm${enabled ? ' skm-btn-primary' : ' skm-btn-outline'}`,
+              'aria-pressed': enabled,
+              disabled: busy,
+              onClick: () => onToggle(true),
+            }, '开启'),
+            h('button', {
+              type: 'button',
+              className: `skm-btn skm-btn-sm${!enabled ? ' skm-btn-primary' : ' skm-btn-outline'}`,
+              'aria-pressed': !enabled,
+              disabled: busy,
+              onClick: () => onToggle(false),
+            }, '关闭'),
+            h('span', { style: { fontSize: 11, color: 'var(--skm-label-3)', marginLeft: 8 } }, '间隔：'),
+            AUTO_INTERVALS.map((option) => h('button', {
+              key: option.id,
+              type: 'button',
+              className: `skm-btn skm-btn-sm${data.intervalMs === option.id ? ' skm-btn-primary' : ' skm-btn-outline'}`,
+              disabled: busy,
+              onClick: () => onInterval(option.id),
+            }, option.label)),
+            h(Btn, { size: 'sm', variant: 'outline', disabled: busy, onClick: onRun },
+              busy ? '扫描中…' : '立即扫描'))
+        : null;
+
+      const dirTable = dirs.length
+        ? h('div', { style: { overflowX: 'auto', WebkitOverflowScrolling: 'touch' } },
+            h('table', { className: 'skm-plan', style: { minWidth: 420, marginBottom: 0 } },
+              h('thead', null, h('tr', null,
+                h('th', null, '工程'), h('th', null, '目录'), h('th', null, '绑定模式'), h('th', null, '技能数'),
+              )),
+              h('tbody', null,
+                dirs.map((d) => h('tr', { key: d.dir },
+                  h('td', null, d.label || '—'),
+                  h('td', { className: 'mono' }, d.relDir),
+                  h('td', { style: { whiteSpace: 'nowrap' } }, BINDING_MODE_LABEL[d.mode] || d.mode || '—'),
+                  h('td', null, d.skip ? '目录不存在' : String(d.count ?? '—')),
+                )),
+              ),
+            ),
+          )
+        : h('p', { style: { margin: '8px 0', color: 'var(--skm-label-3)' } },
+            '还没有工程来源绑定。先到「工程来源」里扫描并绑定一次，自动捕获才有目标目录——它只认已经绑定过的工程。');
+
+      const pendingList = pending.length
+        ? h('div', null,
+            h('p', { style: { margin: '10px 0 4px', fontWeight: 600 } }, '待导入'),
+            pending.map((c) => h('div', { key: c.relPath, style: { display: 'flex', gap: 8, alignItems: 'center', padding: '2px 0', fontSize: 12 } },
+              h('span', { className: 'mono' }, c.name),
+              h('span', { className: 'skm-badge muted' }, c.relPath))))
+        : null;
+
+      const logList = log.length
+        ? h('div', null,
+            h('p', { style: { margin: '10px 0 4px', fontWeight: 600 } }, '最近记录'),
+            log.map((entry) => {
+              const meta = AUTO_ACTIONS[entry.action] || { label: entry.action, tone: 'muted' };
+              return h('div', { key: `${entry.at}-${entry.name}-${entry.action}`, style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '2px 0', fontSize: 12 } },
+                h('span', { className: 'mono', style: { minWidth: 96, color: 'var(--skm-label-3)' } }, fmtTime(entry.at)),
+                h('span', { className: `skm-badge ${meta.tone}` }, meta.label),
+                h('span', { style: { whiteSpace: 'nowrap' } }, entry.name),
+                entry.message
+                  ? h('span', { style: { color: 'var(--skm-err)', flexBasis: '100%', paddingLeft: 104 } }, entry.message)
+                  : entry.bound ? h('span', { className: 'skm-badge ok' }, '已自动绑定') : null);
+            }))
+        : null;
+
+      return h('div', {
+        className: 'skm-veil',
+        role: 'presentation',
+        onMouseDown: (event) => { if (event.target === event.currentTarget) onClose(); },
+        onKeyDown: (event) => {
+          if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
+        },
+      },
+        h('div', { className: 'skm-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': '自动捕获', style: { width: 'min(680px, 92vw)', maxWidth: '92vw' } },
+          h('div', { className: 'skm-dialog-head' },
+            h('h3', null, '自动捕获'),
+            h(Btn, { className: 'icon-only', onClick: onClose, 'aria-label': '关闭' }, h(IconClose, { size: 12 }))),
+          h('div', { className: 'skm-dialog-body' },
+            ready === false
+              ? h('p', { style: { color: 'var(--skm-err)' } },
+                  '当前宿主里还没有自动捕获接口（需要 0.11.0 及以上的 dsh-skill-manager，重启 DSH 后生效）。')
+              : h('div', null,
+                  h('p', { style: { margin: '0 0 8px', color: 'var(--skm-label-3)' } },
+                    '只要有过「工程来源」绑定，这些工程目录里的技能包就会被自动发现：本地还没有的，复制进 ~/.dsh/skills 并自动绑定；本地已有的、已经绑定的，跳过不重复处理。'),
+                  chips,
+                  controls,
+                  dirTable,
+                  pendingList,
+                  logList)),
+          h('div', { className: 'skm-dialog-foot' },
+            h(Btn, { size: 'sm', disabled: busy, onClick: onRefresh }, '重新读取'),
+            h(Btn, { onClick: onClose }, '关闭'))));
+    }
+
     /* ---------------- 页面 ---------------- */
 
     function SkillManagerPage() {
@@ -2909,8 +3087,9 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('all');
       const [selected, setSelected] = useState(() => new Set());
       const [expandedKey, setExpandedKey] = useState(null);
-      // 0.9.0：默认星图；卡片是备用视图。drawerKey 控制右侧详情抽屉
-      const [view, setView] = useState('map');
+      // 0.10.1：默认卡片。星图很吃资源（常驻 rAF + 几十颗星的光晕/流光），
+      // 只在用户主动点「星图」时才挂载，不挂载就不会有布局计算和动画循环。
+      const [view, setView] = useState('cards');
       const [drawerKey, setDrawerKey] = useState(null);
       const [detailState, setDetailState] = useState({ data: null, loading: false, error: null });
       const [selectedRev, setSelectedRev] = useState(null);
@@ -2952,6 +3131,13 @@ window.__ModuleLoader__.load({
       // 差异预览：{ id, data }；id 用来保证"表格显示在点开的那一行下面"
       const [planState, setPlanState] = useState(null);
       const [planBusy, setPlanBusy] = useState(false);
+
+      /* ---------------- 自动捕获（0.11.0） ---------------- */
+
+      const [autoOpen, setAutoOpen] = useState(false);
+      const [autoData, setAutoData] = useState(null);
+      const [autoBusy, setAutoBusy] = useState(false);
+      const [autoReady, setAutoReady] = useState(null);
 
       const run = useCallback(async (label, fn) => {
         setBusy(label);
@@ -3020,6 +3206,72 @@ window.__ModuleLoader__.load({
         setLoading(false);
         return data;
       }, [run, refreshStatus, refreshSources]);
+
+      /**
+       * 自动捕获：读摘要 / 改策略 / 立即跑一次。
+       *
+       * 不借用全局 busy：改的是后台策略，不该把整页的按钮都锁住。
+       * 宿主还是旧进程时路由不存在（404），把入口收起来，而不是把"没重启"变成红字。
+       */
+      const loadAuto = useCallback(async () => {
+        try {
+          setAutoData(await api(R.autocapture));
+          setAutoReady(true);
+          return true;
+        } catch (e) {
+          if (/HTTP 40[34]/.test(String(e && e.message))) {
+            setAutoReady(false);
+            setAutoData(null);
+          }
+          return false;
+        }
+      }, []);
+
+      const saveAuto = useCallback(async (patch) => {
+        setAutoBusy(true);
+        try {
+          const next = await postJson(R.autocaptureSave, patch);
+          setAutoData((prev) => ({ ...(prev || {}), ...next }));
+          return next;
+        } catch (e) {
+          setNotice({ kind: 'err', text: `保存自动捕获设置失败：${e && e.message ? e.message : e}` });
+          return null;
+        } finally {
+          setAutoBusy(false);
+        }
+      }, []);
+
+      const runAuto = useCallback(async () => {
+        setAutoBusy(true);
+        try {
+          const result = await postJson(R.autocaptureRun, { reason: 'manual' });
+          const imported = (result && result.imported) || [];
+          const failed = (result && result.failed) || [];
+          if (imported.length) {
+            setNotice({
+              kind: 'ok',
+              text: `自动捕获：已导入 ${imported.map((i) => i.name).join('、')}${failed.length ? `（另有 ${failed.length} 个失败）` : ''}`,
+            });
+          } else {
+            setNotice({
+              kind: failed.length ? 'err' : 'ok',
+              text: failed.length ? `自动捕获：${failed.length} 个导入失败，明细在面板里` : '自动捕获：没有发现需要导入的新技能',
+            });
+          }
+          await loadAuto();
+          if (imported.length) await refresh();
+          return result;
+        } catch (e) {
+          setNotice({ kind: 'err', text: `自动捕获失败：${e && e.message ? e.message : e}` });
+          return null;
+        } finally {
+          setAutoBusy(false);
+        }
+      }, [loadAuto, refresh]);
+
+      useEffect(() => {
+        if (autoOpen) loadAuto();
+      }, [autoOpen, loadAuto]);
 
       /** 用户点「重新扫描」：连被手动忽略的提示条一起恢复，并重探一次路由 */
       const manualRefresh = useCallback(() => {
@@ -3880,6 +4132,20 @@ window.__ModuleLoader__.load({
                 sourceAttention
                   ? h('span', { className: 'skm-badge warn', style: { marginLeft: 2 } }, sourceAttention)
                   : null),
+            autoReady === false
+              ? null
+              : h(Btn, {
+                  variant: 'outline',
+                  onClick: () => setAutoOpen(true),
+                  disabled: !!busy,
+                  title: '有过工程来源的技能会被自动发现并导入 ~/.dsh/skills',
+                }, '自动捕获',
+                autoData && autoData.enabled === false
+                  ? h('span', { className: 'skm-badge muted', style: { marginLeft: 2 } }, '关')
+                  : null,
+                autoData && Array.isArray(autoData.pending) && autoData.pending.length
+                  ? h('span', { className: 'skm-badge warn', style: { marginLeft: 2 } }, autoData.pending.length)
+                  : null),
             h(Btn, { variant: 'outline', onClick: () => setImportOpen(true), disabled: !!busy },
               h(IconImport, { size: 13 }), '导入'),
             h(Btn, {
@@ -4277,6 +4543,18 @@ window.__ModuleLoader__.load({
           discoverImporting: discoverState.importing,
           plan: planState,
           planBusy,
+        }),
+
+        h(AutoCapturePanel, {
+          open: autoOpen,
+          onClose: () => setAutoOpen(false),
+          data: autoData,
+          ready: autoReady,
+          busy: autoBusy,
+          onRefresh: loadAuto,
+          onToggle: (enabled) => saveAuto({ enabled }),
+          onInterval: (intervalMs) => saveAuto({ intervalMs }),
+          onRun: runAuto,
         }),
 
         h(ImportDialog, {
